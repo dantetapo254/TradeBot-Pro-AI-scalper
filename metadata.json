@@ -1,0 +1,6 @@
+{
+  "name": "VortexDesk — AI Scalping & MT5 Trading Terminal",
+  "description": "Real-time AI market analysis, scalping strategy automation, live breakout signal scanner, customizable risk controls, and MetaTrader 5 bridge execution.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,313 @@
+export type Timeframe = '15s' | '1m' | '5m' | '15m';
+
+export type OrderSide = 'BUY' | 'SELL';
+
+export type StrategyId =
+  | 'bidirectional_adaptive'
+  | 'multi_confluence'
+  | 'ema_pullback'
+  | 'vwap_breakout'
+  | 'rsi_reversal'
+  | 'bollinger_squeeze';
+
+export type ExecutionMode = 'paper' | 'mt5_live';
+
+export type AssetCategory = 'Stocks' | 'Indices' | 'Forex' | 'Commodities' | 'Crypto';
+
+export interface InstrumentConfig {
+  symbol: string;
+  name: string;
+  category: AssetCategory;
+  basePrice: number;
+  digits: number;
+  pointValue: number; // smallest price step / pip-like unit
+  contractSize: number; // multiplier per 1.00 lot for PnL calculation
+  spreadPoints: number;
+  volatility: number; // per-tick fractional sigma
+  avgVolume: number;
+  mt5Symbol: string;
+}
+
+export interface Candle {
+  time: number; // unix ms bucket start
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+}
+
+export interface CandlestickPattern {
+  name: string;
+  bias: 'bullish' | 'bearish' | 'neutral';
+  reliability: number; // 1-3
+  candleIndex: number;
+  time: number;
+  description: string;
+}
+
+export interface IndicatorSnapshot {
+  ema9: number;
+  ema21: number;
+  ema50: number;
+  sma20: number;
+  vwap: number;
+  rsi14: number;
+  atr14: number;
+  bbUpper: number;
+  bbMiddle: number;
+  bbLower: number;
+  bbWidthPct: number;
+  isSqueeze: boolean;
+  macdLine: number;
+  macdSignal: number;
+  macdHist: number;
+  volumeRatio: number; // current volume vs 20-bar avg
+  trendBias: 'Strong Bullish' | 'Bullish' | 'Neutral' | 'Bearish' | 'Strong Bearish';
+}
+
+export interface LiveTick {
+  symbol: string;
+  bid: number;
+  ask: number;
+  last: number;
+  spreadPoints: number;
+  changePct: number;
+  volume: number;
+  timestamp: number;
+  indicators: IndicatorSnapshot;
+  latestPattern: CandlestickPattern | null;
+}
+
+export interface BreakoutSignal {
+  id: string;
+  symbol: string;
+  side: OrderSide;
+  strategy: StrategyId;
+  strategyLabel: string;
+  confidence: number; // 0-100
+  triggerPrice: number;
+  stopLoss: number;
+  takeProfit: number;
+  riskReward: number;
+  patternName: string | null;
+  reason: string;
+  rsi14: number;
+  volumeRatio: number;
+  spreadPoints: number;
+  timestamp: number;
+  status: 'active' | 'executed' | 'expired';
+}
+
+export interface OpenPosition {
+  id: string;
+  mt5Ticket: number | null;
+  symbol: string;
+  side: OrderSide;
+  lotSize: number;
+  entryPrice: number;
+  currentPrice: number;
+  stopLoss: number;
+  takeProfit: number;
+  initialRiskUsd: number;
+  unrealizedPnl: number;
+  unrealizedPnlPct: number;
+  strategy: StrategyId;
+  strategyLabel: string;
+  openedAt: number;
+  executionMode: ExecutionMode;
+  executionLatencyMs: number;
+  trailingActive: boolean;
+  breakEvenMoved: boolean;
+  peakPnl: number;
+}
+
+export interface ClosedTrade {
+  id: string;
+  mt5Ticket: number | null;
+  symbol: string;
+  side: OrderSide;
+  lotSize: number;
+  entryPrice: number;
+  exitPrice: number;
+  stopLoss: number;
+  takeProfit: number;
+  realizedPnl: number;
+  commission: number;
+  netPnl: number;
+  returnPct: number;
+  closeReason: 'TP' | 'SL' | 'TRAILING' | 'MANUAL' | 'REVERSAL' | 'CIRCUIT_BREAKER';
+  strategy: StrategyId;
+  strategyLabel: string;
+  openedAt: number;
+  closedAt: number;
+  durationSec: number;
+  executionMode: ExecutionMode;
+  executionLatencyMs: number;
+}
+
+export interface RiskSettings {
+  accountBalance: number;
+  riskPerTradePct: number; // e.g., 1.0%
+  fixedLotSize: number; // used when sizingMode === 'fixed'
+  sizingMode: 'dynamic_risk' | 'fixed';
+  slAtrMultiplier: number; // e.g., 1.5
+  tpAtrMultiplier: number; // e.g., 2.4 (gives 1:1.6 R:R)
+  trailingStopEnabled: boolean;
+  trailingActivationR: number; // activate trailing at +1.0R
+  trailingStepAtr: number; // trail behind by 0.9 ATR
+  breakEvenEnabled: boolean;
+  breakEvenTriggerR: number; // move SL to entry at +0.7R
+  maxConcurrentTrades: number;
+  maxDailyLossUsd: number;
+  dailyProfitTargetUsd: number;
+  maxSpreadMultiplier: number; // max allowed spread vs baseline
+  minConfidence: number; // 55-95
+  cooldownSec: number; // per-symbol cooldown
+  activeStrategy: StrategyId;
+  autoCloseOnReversal: boolean;
+  allowHedging: boolean;
+  watchedSymbols: string[];
+}
+
+export interface StrategyMeta {
+  id: StrategyId;
+  name: string;
+  shortName: string;
+  description: string;
+  idealRegime: string;
+  targetRiskReward: string;
+  avgHoldTime: string;
+  winRateHint: string;
+}
+
+export interface AiAnalysisResponse {
+  symbol: string;
+  action: 'BUY' | 'SELL' | 'WAIT';
+  confidence: number;
+  strategyUsed: string;
+  candlestickPattern: string;
+  entryPrice: number;
+  stopLoss: number;
+  takeProfit: number;
+  riskRewardRatio: number;
+  trendBias: 'Strong Bullish' | 'Bullish' | 'Neutral' | 'Bearish' | 'Strong Bearish';
+  marketSummary: string;
+  keyLevels: {
+    support: number;
+    resistance: number;
+  };
+  invalidationReason: string;
+  analyzedAt: number;
+}
+
+export interface Mt5OrderCommand {
+  id: string;
+  type: 'OPEN' | 'CLOSE' | 'MODIFY';
+  symbol: string;
+  side?: OrderSide;
+  lotSize?: number;
+  price?: number;
+  stopLoss?: number;
+  takeProfit?: number;
+  positionId?: string;
+  mt5Ticket?: number | null;
+  strategy?: string;
+  createdAt: number;
+  status: 'queued' | 'dispatched' | 'filled' | 'rejected';
+  brokerMessage?: string;
+  filledAt?: number;
+  latencyMs?: number;
+}
+
+export interface Mt5BridgeStatus {
+  connected: boolean;
+  mode: ExecutionMode;
+  accountLogin: string | null;
+  brokerServer: string | null;
+  accountEquity: number | null;
+  accountBalance: number | null;
+  accountLeverage: string | null;
+  lastHeartbeatAt: number | null;
+  pingMs: number | null;
+  tokenHint: string;
+  pendingCommands: number;
+  recentCommands: Mt5OrderCommand[];
+  selectedBrokerId: string;
+  selectedBrokerName: string;
+  selectedBrokerServer: string;
+  symbolSuffix: string;
+  rejectedAttempts: number;
+  lastRejectedAt: number | null;
+  lastRejectedReason: string | null;
+  usingEnvSecret: boolean;
+}
+
+export interface AccountSnapshot {
+  startingBalance: number;
+  balance: number;
+  equity: number;
+  realizedPnlToday: number;
+  unrealizedPnl: number;
+  netPnlToday: number;
+  dailyLossUsedPct: number;
+  dailyTargetReachedPct: number;
+  winRate: number;
+  profitFactor: number;
+  totalTrades: number;
+  wins: number;
+  losses: number;
+  avgWin: number;
+  avgLoss: number;
+  maxDrawdownUsd: number;
+  avgExecutionLatencyMs: number;
+  botRunning: boolean;
+  circuitBreakerTripped: boolean;
+  circuitBreakerReason: string | null;
+  executionMode: ExecutionMode;
+}
+
+export interface EquityPoint {
+  time: number;
+  equity: number;
+  balance: number;
+}
+
+export interface BotSnapshot {
+  account: AccountSnapshot;
+  riskSettings: RiskSettings;
+  ticks: LiveTick[];
+  positions: OpenPosition[];
+  recentTrades: ClosedTrade[];
+  signals: BreakoutSignal[];
+  equityCurve: EquityPoint[];
+  mt5: Mt5BridgeStatus;
+  serverTime: number;
+}
+
+export interface SymbolChartPayload {
+  symbol: string;
+  timeframe: Timeframe;
+  candles: Candle[];
+  patterns: CandlestickPattern[];
+  indicators: IndicatorSnapshot;
+  instrument: InstrumentConfig;
+}
+
+export interface BacktestResult {
+  symbol: string;
+  timeframe: Timeframe;
+  strategy: StrategyId;
+  strategyLabel: string;
+  barsTested: number;
+  totalTrades: number;
+  wins: number;
+  losses: number;
+  winRate: number;
+  netPnl: number;
+  returnPct: number;
+  profitFactor: number;
+  maxDrawdownUsd: number;
+  sharpeEstimate: number;
+  equityCurve: { index: number; time: number; equity: number }[];
+}
