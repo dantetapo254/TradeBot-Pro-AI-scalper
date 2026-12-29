@@ -448,15 +448,11 @@ export function Mt5BridgeView({
                 {mt5.connected ? 'MT5 Connected' : 'Bridge Ready'} ·{' '}
                 {mt5.selectedBrokerName === 'Not Configured' ? 'Select a Broker' : mt5.selectedBrokerName}
               </span>
-              <span
-                className={`text-xs font-semibold ${
-                  mt5.connected
-                    ? 'text-[#15803d] dark:text-emerald-400'
-                    : 'text-amber-700 dark:text-amber-400'
-                }`}
-              >
-                {mt5.connected ? 'Linked' : 'Paper Mode'}
-              </span>
+              {mt5.connected && (
+                <span className="text-xs font-semibold text-[#15803d] dark:text-emerald-400">
+                  Linked
+                </span>
+              )}
             </div>
             <div className="text-xs font-mono tabular-nums text-slate-600 dark:text-slate-400 truncate mt-0.5">
               {userName}
