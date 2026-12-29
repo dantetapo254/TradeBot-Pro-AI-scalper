@@ -1,0 +1,289 @@
+{
+  "entities": {
+    "UserWorkspaceSettings": {
+      "title": "UserWorkspaceSettings",
+      "description": "Persistent per-user trading bot configuration, broker selection, and MT5 account identifiers saved across app updates.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owning user.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "User display name inside the trading desk.",
+          "maxLength": 80
+        },
+        "brokerId": {
+          "type": "string",
+          "description": "Selected MT5 broker preset ID.",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "brokerName": {
+          "type": "string",
+          "description": "Selected MT5 broker display name.",
+          "maxLength": 80
+        },
+        "brokerServer": {
+          "type": "string",
+          "description": "Selected MT5 broker server name.",
+          "maxLength": 100
+        },
+        "expectedAccountLogin": {
+          "type": "string",
+          "description": "User MT5 account login number or identifier.",
+          "maxLength": 40
+        },
+        "expectedBrokerServer": {
+          "type": "string",
+          "description": "User linked MT5 broker server.",
+          "maxLength": 100
+        },
+        "symbolSuffix": {
+          "type": "string",
+          "description": "Optional broker symbol suffix (e.g. m, .r).",
+          "maxLength": 16
+        },
+        "executionMode": {
+          "type": "string",
+          "description": "Preferred execution mode.",
+          "enum": ["mt5_live", "paper"]
+        },
+        "themeId": {
+          "type": "string",
+          "description": "Preferred UI color theme.",
+          "enum": ["stone", "paper", "obsidian", "ocean"]
+        },
+        "activeStrategy": {
+          "type": "string",
+          "description": "Active trading strategy ID.",
+          "maxLength": 48,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sizingMode": {
+          "type": "string",
+          "description": "Lot sizing mode.",
+          "enum": ["fixed", "risk_pct"]
+        },
+        "fixedLotSize": {
+          "type": "number",
+          "description": "Configured fixed lot size."
+        },
+        "riskPerTradePct": {
+          "type": "number",
+          "description": "Configured risk percentage per trade."
+        },
+        "maxConcurrentTrades": {
+          "type": "number",
+          "description": "Maximum simultaneous open trades."
+        },
+        "quickProfitEnabled": {
+          "type": "boolean",
+          "description": "Whether quick small-profit banking is enabled."
+        },
+        "quickProfitUsd": {
+          "type": "number",
+          "description": "Quick profit target in USD."
+        },
+        "collectiveProfitEnabled": {
+          "type": "boolean",
+          "description": "Whether collective profit close-and-reopen cycle is enabled."
+        },
+        "collectiveProfitTargetUsd": {
+          "type": "number",
+          "description": "Collective floating profit target in USD."
+        },
+        "collectiveReopenOnClose": {
+          "type": "boolean",
+          "description": "Whether to open fresh trades after hitting collective target."
+        },
+        "lossGuardEnabled": {
+          "type": "boolean",
+          "description": "Whether pop-up loss warning alerts are enabled."
+        },
+        "maxDailyLossUsd": {
+          "type": "number",
+          "description": "Daily loss alert threshold in USD."
+        },
+        "maxConsecutiveLosses": {
+          "type": "number",
+          "description": "Consecutive loss alert threshold."
+        },
+        "maxDrawdownPct": {
+          "type": "number",
+          "description": "Drawdown percentage alert threshold."
+        },
+        "watchedSymbols": {
+          "type": "array",
+          "description": "Bounded list of symbols enabled for automated scanning."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the last save."
+        }
+      },
+      "required": [
+        "ownerId",
+        "brokerId",
+        "brokerName",
+        "executionMode",
+        "themeId",
+        "activeStrategy",
+        "sizingMode",
+        "fixedLotSize",
+        "riskPerTradePct",
+        "maxConcurrentTrades",
+        "updatedAt"
+      ]
+    },
+    "UserClosedTrade": {
+      "title": "UserClosedTrade",
+      "description": "Immutable backup record of a user's closed trade for history persistence.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owning user.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "tradeId": {
+          "type": "string",
+          "description": "Unique closed trade ID.",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "symbol": {
+          "type": "string",
+          "description": "Traded instrument symbol.",
+          "maxLength": 32
+        },
+        "side": {
+          "type": "string",
+          "description": "Trade direction.",
+          "enum": ["BUY", "SELL"]
+        },
+        "lotSize": {
+          "type": "number",
+          "description": "Executed lot volume."
+        },
+        "entryPrice": {
+          "type": "number",
+          "description": "Trade entry price."
+        },
+        "exitPrice": {
+          "type": "number",
+          "description": "Trade exit price."
+        },
+        "netPnl": {
+          "type": "number",
+          "description": "Net realized profit or loss in USD."
+        },
+        "closeReason": {
+          "type": "string",
+          "description": "Reason the trade closed.",
+          "maxLength": 32
+        },
+        "strategyLabel": {
+          "type": "string",
+          "description": "Strategy used for the trade.",
+          "maxLength": 64
+        },
+        "executionMode": {
+          "type": "string",
+          "description": "Execution mode for the trade.",
+          "enum": ["mt5_live", "paper"]
+        },
+        "closedAtMs": {
+          "type": "number",
+          "description": "Epoch timestamp in milliseconds when the trade closed."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when backed up."
+        }
+      },
+      "required": [
+        "ownerId",
+        "tradeId",
+        "symbol",
+        "side",
+        "lotSize",
+        "netPnl",
+        "executionMode",
+        "closedAtMs",
+        "createdAt"
+      ]
+    },
+    "UserAccountProfile": {
+      "title": "UserAccountProfile",
+      "description": "Private user account profile containing display name, email, and role metadata.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owning user.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "User display name.",
+          "maxLength": 80
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified account email address.",
+          "maxLength": 160
+        },
+        "role": {
+          "type": "string",
+          "description": "Assigned role (strictly non-self-upgradable).",
+          "enum": ["trader"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when profile was last updated."
+        }
+      },
+      "required": [
+        "ownerId",
+        "displayName",
+        "email",
+        "role",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserAccountProfile" },
+      "description": "Private user profile isolated strictly to the owning user or verified admin."
+    },
+    "/users/{userId}/workspace/{docId}": {
+      "schema": { "$ref": "#/entities/UserWorkspaceSettings" },
+      "description": "Persistent user bot configuration, broker preset, and MT5 account identifiers (docId='settings')."
+    },
+    "/users/{userId}/trades/{tradeId}": {
+      "schema": { "$ref": "#/entities/UserClosedTrade" },
+      "description": "Immutable closed trade backup records belonging solely to userId."
+    },
+    "/admins/{adminUid}": {
+      "schema": "string",
+      "description": "Trusted admin membership marker documents managed only via console."
+    }
+  }
+}

@@ -31,6 +31,15 @@ import { AuthGate } from './components/AuthGate';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { ForexMotivationSplash } from './components/ForexMotivationSplash';
+import { CloudSyncButton } from './components/CloudSyncButton';
+import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
+import { auth as firebaseAuth, googleProvider } from './lib/firebase';
+import {
+  ensureCloudUserProfile,
+  loadCloudWorkspaceSettings,
+  saveCloudClosedTrade,
+  saveCloudWorkspaceSettings,
+} from './lib/cloudSync';
 import { formatUsd, playDeskTone, sendBrowserNotification } from './lib/format';
 import {
   APP_THEMES,
@@ -132,6 +141,15 @@ export default function App() {
   const themeMenuRef = useRef<HTMLDivElement | null>(null);
   const [sessionNotice, setSessionNotice] = useState<string | null>(null);
   const [motivationSplash, setMotivationSplash] = useState<{ awayMinutes: number } | null>(null);
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [cloudAuthReady, setCloudAuthReady] = useState(false);
+  const [cloudSyncing, setCloudSyncing] = useState(false);
+  const [cloudLastSyncedAt, setCloudLastSyncedAt] = useState<number | null>(null);
+  const [cloudSyncError, setCloudSyncError] = useState<string | null>(null);
+  const cloudRestoredForUserRef = useRef<string | null>(null);
+  const lastCloudSigRef = useRef<string>('');
+  const snapshotRef = useRef<BotSnapshot | null>(null);
+  const themeIdRef = useRef<AppThemeId>('stone');
   const [themeId, setThemeId] = useState<AppThemeId>(() => {
     try {
       return normalizeThemeId(localStorage.getItem('vortexdesk_theme'));
@@ -142,6 +160,8 @@ export default function App() {
   const darkMode = THEME_MAP[themeId]?.isDark ?? false;
 
   const [snapshot, setSnapshot] = useState<BotSnapshot | null>(null);
+  snapshotRef.current = snapshot;
+  themeIdRef.current = themeId;
   const [streamConnected, setStreamConnected] = useState(false);
   const [selectedSymbol, setSelectedSymbol] = useState(readInitialSymbol);
   const [timeframe, setTimeframe] = useState<Timeframe>(readInitialTimeframe);
@@ -313,6 +333,20 @@ export default function App() {
       // Ignore storage restrictions
     }
   }, [themeId]);
+
+  // Firebase Auth listener for persistent cloud backup across app updates
+  useEffect(() => {
+    const unsub = onAuthStateChanged(firebaseAuth, (user) => {
+      setFirebaseUser(user);
+      setCloudAuthReady(true);
+      if (!user) {
+        cloudRestoredForUserRef.current = null;
+        lastCloudSigRef.current = '';
+        setCloudSyncError(null);
+      }
+    });
+    return unsub;
+  }, []);
 
   // Persist active route, symbol, and timeframe across reloads
   useEffect(() => {
@@ -686,6 +720,9 @@ export default function App() {
             message: `${t.closeReason} · Held ${t.durationSec}s`,
             tone: win ? 'emerald' : 'rose',
           });
+          if (firebaseAuth.currentUser?.emailVerified) {
+            saveCloudClosedTrade(t).catch(() => {});
+          }
         } catch {
           // Ignore
         }
@@ -954,6 +991,196 @@ export default function App() {
     setActiveView('dashboard');
   };
 
+  // Restore saved Firestore workspace config into a fresh engine after an update/restart
+  const restoreFromCloudIfNeeded = useCallback(
+    async (force = false) => {
+      const fbUser = firebaseAuth.currentUser;
+      const appUser = currentUserRef.current;
+      const snap = snapshotRef.current;
+      if (!fbUser || !fbUser.emailVerified || !appUser || !snap) return;
+      const key = `${fbUser.uid}:${appUser.id}`;
+      if (!force && cloudRestoredForUserRef.current === key) return;
+      cloudRestoredForUserRef.current = key;
+      setCloudSyncing(true);
+      setCloudSyncError(null);
+      try {
+        await ensureCloudUserProfile(appUser.displayName);
+        const saved = await loadCloudWorkspaceSettings();
+        if (!saved) {
+          await saveCloudWorkspaceSettings(snap, themeIdRef.current, appUser.displayName);
+          setCloudLastSyncedAt(Date.now());
+          return;
+        }
+
+        const isFreshServer =
+          snap.mt5.selectedBrokerName === 'Not Configured' &&
+          !snap.mt5.expectedAccountLogin &&
+          !snap.mt5.expectedBrokerServer;
+
+        if (force || isFreshServer) {
+          if (saved.brokerId && saved.brokerName && saved.brokerName !== 'Not Configured') {
+            await apiFetch('/api/mt5/broker', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                brokerId: saved.brokerId,
+                customName: saved.brokerId === 'custom_mt5' ? saved.brokerName : undefined,
+                customServer: saved.brokerServer || saved.expectedBrokerServer || '',
+                symbolSuffix: saved.symbolSuffix || '',
+              }),
+            });
+          }
+          if (saved.expectedAccountLogin || saved.expectedBrokerServer) {
+            await apiFetch('/api/mt5/account', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                login: saved.expectedAccountLogin || '',
+                server: saved.expectedBrokerServer || '',
+              }),
+            });
+          }
+          if (saved.executionMode === 'paper' || saved.executionMode === 'mt5_live') {
+            await apiFetch('/api/mt5/mode', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ mode: saved.executionMode }),
+            });
+          }
+          await apiFetch('/api/settings', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              activeStrategy: saved.activeStrategy,
+              sizingMode: saved.sizingMode === 'risk_pct' ? 'dynamic_risk' : 'fixed',
+              fixedLotSize: saved.fixedLotSize,
+              riskPerTradePct: saved.riskPerTradePct,
+              maxConcurrentTrades: saved.maxConcurrentTrades,
+              quickProfitEnabled: saved.quickProfitEnabled,
+              quickProfitUsd: saved.quickProfitUsd,
+              collectiveProfitEnabled: saved.collectiveProfitEnabled,
+              collectiveProfitTargetUsd: saved.collectiveProfitTargetUsd,
+              collectiveReopenOnClose: saved.collectiveReopenOnClose,
+              lossGuardEnabled: saved.lossGuardEnabled,
+              maxDailyLossUsd: saved.maxDailyLossUsd,
+              maxConsecutiveLosses: saved.maxConsecutiveLosses,
+              maxDrawdownPct: saved.maxDrawdownPct,
+              watchedSymbols: saved.watchedSymbols,
+            }),
+          });
+          if (saved.themeId) {
+            setThemeId(normalizeThemeId(saved.themeId));
+          }
+          if (isFreshServer) {
+            pushToast({
+              title: 'Settings Restored from Cloud',
+              message: `Recovered ${saved.brokerName !== 'Not Configured' ? saved.brokerName + ' · ' : ''}strategy, lot size & account preferences.`,
+              tone: 'emerald',
+            });
+          }
+        }
+        setCloudLastSyncedAt(Date.now());
+      } catch (err) {
+        setCloudSyncError(err instanceof Error ? err.message : 'Cloud sync error');
+      } finally {
+        setCloudSyncing(false);
+      }
+    },
+    [apiFetch, pushToast]
+  );
+
+  // Trigger cloud restore once both app auth, Firebase auth, and initial snapshot are ready
+  const hasSnapshot = Boolean(snapshot);
+  useEffect(() => {
+    if (!cloudAuthReady || !firebaseUser || !currentUser || !hasSnapshot) return;
+    restoreFromCloudIfNeeded(false);
+  }, [cloudAuthReady, firebaseUser, currentUser, hasSnapshot, restoreFromCloudIfNeeded]);
+
+  // Debounced auto-save whenever broker, MT5 account link, bot settings, or theme change
+  const cloudConfigSig = snapshot
+    ? JSON.stringify({
+        brokerId: snapshot.mt5.selectedBrokerId,
+        brokerName: snapshot.mt5.selectedBrokerName,
+        brokerServer: snapshot.mt5.selectedBrokerServer,
+        expectedAccountLogin: snapshot.mt5.expectedAccountLogin,
+        expectedBrokerServer: snapshot.mt5.expectedBrokerServer,
+        symbolSuffix: snapshot.mt5.symbolSuffix,
+        mode: snapshot.mt5.mode,
+        themeId,
+        activeStrategy: snapshot.riskSettings.activeStrategy,
+        sizingMode: snapshot.riskSettings.sizingMode,
+        fixedLotSize: snapshot.riskSettings.fixedLotSize,
+        riskPerTradePct: snapshot.riskSettings.riskPerTradePct,
+        maxConcurrentTrades: snapshot.riskSettings.maxConcurrentTrades,
+        quickProfitEnabled: snapshot.riskSettings.quickProfitEnabled,
+        quickProfitUsd: snapshot.riskSettings.quickProfitUsd,
+        collectiveProfitEnabled: snapshot.riskSettings.collectiveProfitEnabled,
+        collectiveProfitTargetUsd: snapshot.riskSettings.collectiveProfitTargetUsd,
+        collectiveReopenOnClose: snapshot.riskSettings.collectiveReopenOnClose,
+        lossGuardEnabled: snapshot.riskSettings.lossGuardEnabled,
+        maxDailyLossUsd: snapshot.riskSettings.maxDailyLossUsd,
+        maxConsecutiveLosses: snapshot.riskSettings.maxConsecutiveLosses,
+        maxDrawdownPct: snapshot.riskSettings.maxDrawdownPct,
+        watchedSymbols: snapshot.riskSettings.watchedSymbols,
+      })
+    : '';
+
+  useEffect(() => {
+    if (!firebaseUser || !firebaseUser.emailVerified || !currentUser || !cloudConfigSig) return;
+    if (!cloudRestoredForUserRef.current) return;
+    if (cloudConfigSig === lastCloudSigRef.current) return;
+    const timer = setTimeout(async () => {
+      const latestSnap = snapshotRef.current;
+      const appUser = currentUserRef.current;
+      if (!latestSnap || !appUser) return;
+      setCloudSyncing(true);
+      setCloudSyncError(null);
+      try {
+        await saveCloudWorkspaceSettings(latestSnap, themeIdRef.current, appUser.displayName);
+        lastCloudSigRef.current = cloudConfigSig;
+        setCloudLastSyncedAt(Date.now());
+      } catch (err) {
+        setCloudSyncError(err instanceof Error ? err.message : 'Could not save to cloud');
+      } finally {
+        setCloudSyncing(false);
+      }
+    }, 1500);
+    return () => clearTimeout(timer);
+  }, [firebaseUser, currentUser, cloudConfigSig]);
+
+  const handleConnectCloudBackup = async () => {
+    if (currentUserRef.current?.role !== 'admin') return;
+    try {
+      setCloudSyncError(null);
+      if (!firebaseAuth.currentUser) {
+        await signInWithPopup(firebaseAuth, googleProvider);
+      }
+      cloudRestoredForUserRef.current = null;
+      await restoreFromCloudIfNeeded(false);
+      if (firebaseAuth.currentUser?.emailVerified) {
+        pushToast({
+          title: 'Cloud Backup Active',
+          message: `Your profile, broker, MT5 link & bot settings are synced with ${firebaseAuth.currentUser.email}.`,
+          tone: 'emerald',
+        });
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not connect Google backup.';
+      setCloudSyncError(msg);
+      pushToast({ title: 'Cloud Backup Failed', message: msg, tone: 'rose' });
+    }
+  };
+
+  const handleDisconnectCloudBackup = async () => {
+    if (currentUserRef.current?.role !== 'admin') return;
+    try {
+      await signOut(firebaseAuth);
+      pushToast({ title: 'Cloud Backup Disconnected', message: 'Local session continues normally.', tone: 'sky' });
+    } catch {
+      // Ignore
+    }
+  };
+
   const isAdmin = currentUser?.role === 'admin';
   const visibleNavItems = NAV_ITEMS.filter((n) => !n.adminOnly || isAdmin);
   const activeNavMeta = visibleNavItems.find((n) => n.id === activeView) ?? visibleNavItems[0];
@@ -1123,6 +1350,16 @@ export default function App() {
             </div>
 
             <div className="flex items-center gap-2 shrink-0">
+              {isAdmin && (
+                <CloudSyncButton
+                  firebaseUser={firebaseUser}
+                  syncing={cloudSyncing}
+                  lastSyncedAt={cloudLastSyncedAt}
+                  syncError={cloudSyncError}
+                  onConnect={handleConnectCloudBackup}
+                  onDisconnect={handleDisconnectCloudBackup}
+                />
+              )}
               <PWAInstallButton compact />
               <div className="relative" ref={notifWrapRef}>
                 <button

@@ -1,0 +1,224 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---- Global Hardened Primitives ----
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'brookmartins001@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function parentUserExists(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId));
+    }
+
+    function isOptBoundedString(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isBoundedNumber(val, minVal, maxVal) {
+      return (val is int || val is float) && val >= minVal && val <= maxVal;
+    }
+
+    // ---- Validation Blueprints ----
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['ownerId', 'displayName', 'email', 'role', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'displayName', 'email', 'role', 'createdAt', 'updatedAt'])
+        && data.ownerId is string && isValidId(data.ownerId) && data.ownerId == userId
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && data.role == 'trader'
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspaceSettings(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'brokerId', 'brokerName', 'executionMode', 'themeId',
+          'activeStrategy', 'sizingMode', 'fixedLotSize', 'riskPerTradePct',
+          'maxConcurrentTrades', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'displayName', 'brokerId', 'brokerName', 'brokerServer',
+          'expectedAccountLogin', 'expectedBrokerServer', 'symbolSuffix',
+          'executionMode', 'themeId', 'activeStrategy', 'sizingMode',
+          'fixedLotSize', 'riskPerTradePct', 'maxConcurrentTrades',
+          'quickProfitEnabled', 'quickProfitUsd', 'collectiveProfitEnabled',
+          'collectiveProfitTargetUsd', 'collectiveReopenOnClose',
+          'lossGuardEnabled', 'maxDailyLossUsd', 'maxConsecutiveLosses',
+          'maxDrawdownPct', 'watchedSymbols', 'updatedAt'
+        ])
+        && data.ownerId is string && isValidId(data.ownerId) && data.ownerId == userId
+        && isOptBoundedString(data, 'displayName', 80)
+        && data.brokerId is string && data.brokerId.size() >= 1 && data.brokerId.size() <= 64 && data.brokerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.brokerName is string && data.brokerName.size() >= 1 && data.brokerName.size() <= 80
+        && isOptBoundedString(data, 'brokerServer', 100)
+        && isOptBoundedString(data, 'expectedAccountLogin', 40)
+        && isOptBoundedString(data, 'expectedBrokerServer', 100)
+        && isOptBoundedString(data, 'symbolSuffix', 16)
+        && data.executionMode in ['mt5_live', 'paper']
+        && data.themeId in ['stone', 'paper', 'obsidian', 'ocean']
+        && data.activeStrategy is string && data.activeStrategy.size() >= 1 && data.activeStrategy.size() <= 48 && data.activeStrategy.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.sizingMode in ['fixed', 'risk_pct']
+        && isBoundedNumber(data.fixedLotSize, 0.001, 500)
+        && isBoundedNumber(data.riskPerTradePct, 0.01, 100)
+        && isBoundedNumber(data.maxConcurrentTrades, 1, 100)
+        && (!('quickProfitEnabled' in data) || data.quickProfitEnabled is bool)
+        && (!('quickProfitUsd' in data) || isBoundedNumber(data.quickProfitUsd, 0, 1000000))
+        && (!('collectiveProfitEnabled' in data) || data.collectiveProfitEnabled is bool)
+        && (!('collectiveProfitTargetUsd' in data) || isBoundedNumber(data.collectiveProfitTargetUsd, 0, 1000000))
+        && (!('collectiveReopenOnClose' in data) || data.collectiveReopenOnClose is bool)
+        && (!('lossGuardEnabled' in data) || data.lossGuardEnabled is bool)
+        && (!('maxDailyLossUsd' in data) || isBoundedNumber(data.maxDailyLossUsd, 0, 10000000))
+        && (!('maxConsecutiveLosses' in data) || isBoundedNumber(data.maxConsecutiveLosses, 0, 100))
+        && (!('maxDrawdownPct' in data) || isBoundedNumber(data.maxDrawdownPct, 0, 100))
+        && (!('watchedSymbols' in data) || (
+          data.watchedSymbols is list &&
+          data.watchedSymbols.size() <= 60 &&
+          (data.watchedSymbols.size() == 0 || (data.watchedSymbols[0] is string && data.watchedSymbols[0].size() <= 24))
+        ))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidClosedTrade(data, userId, tradeId) {
+      return data.keys().hasAll([
+          'ownerId', 'tradeId', 'symbol', 'side', 'lotSize',
+          'netPnl', 'executionMode', 'closedAtMs', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'tradeId', 'symbol', 'side', 'lotSize',
+          'entryPrice', 'exitPrice', 'netPnl', 'closeReason',
+          'strategyLabel', 'executionMode', 'closedAtMs', 'createdAt'
+        ])
+        && data.ownerId is string && isValidId(data.ownerId) && data.ownerId == userId
+        && data.tradeId is string && isValidId(data.tradeId) && data.tradeId == tradeId
+        && data.symbol is string && data.symbol.size() >= 1 && data.symbol.size() <= 32
+        && data.side in ['BUY', 'SELL']
+        && isBoundedNumber(data.lotSize, 0.001, 500)
+        && (!('entryPrice' in data) || isBoundedNumber(data.entryPrice, 0, 100000000))
+        && (!('exitPrice' in data) || isBoundedNumber(data.exitPrice, 0, 100000000))
+        && isBoundedNumber(data.netPnl, -10000000, 10000000)
+        && isOptBoundedString(data, 'closeReason', 32)
+        && isOptBoundedString(data, 'strategyLabel', 64)
+        && data.executionMode in ['mt5_live', 'paper']
+        && isBoundedNumber(data.closedAtMs, 1, 9999999999999)
+        && data.createdAt is timestamp;
+    }
+
+    // ---- Admins Marker Collection (console-managed only) ----
+    match /admins/{adminUid} {
+      allow get: if isValidId(adminUid) && isOwner(adminUid);
+      allow list, create, update, delete: if false;
+    }
+
+    // ---- User Profiles (PII strictly owner or verified admin) ----
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().email == request.auth.token.email
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && (isOwner(userId) || isAdmin())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().role == existing().role
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt'])
+        );
+
+      allow delete: if false;
+
+      // ---- Persistent Workspace Settings (docId == 'settings') ----
+      match /workspace/{docId} {
+        allow get: if isValidId(userId) && isValidId(docId) && (isOwner(userId) || isAdmin());
+        allow list: if false;
+
+        allow create: if isValidId(userId)
+          && isValidId(docId)
+          && docId == 'settings'
+          && isOwner(userId)
+          && isValidWorkspaceSettings(incoming(), userId)
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+
+        allow update: if isValidId(userId)
+          && isValidId(docId)
+          && docId == 'settings'
+          && isValidWorkspaceSettings(incoming(), userId)
+          && (isOwner(userId) || isAdmin())
+          && incoming().ownerId == existing().ownerId
+          && incoming().updatedAt == request.time
+          && (
+            isAdmin() ||
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'displayName', 'brokerId', 'brokerName', 'brokerServer',
+              'expectedAccountLogin', 'expectedBrokerServer', 'symbolSuffix',
+              'executionMode', 'themeId', 'activeStrategy', 'sizingMode',
+              'fixedLotSize', 'riskPerTradePct', 'maxConcurrentTrades',
+              'quickProfitEnabled', 'quickProfitUsd', 'collectiveProfitEnabled',
+              'collectiveProfitTargetUsd', 'collectiveReopenOnClose',
+              'lossGuardEnabled', 'maxDailyLossUsd', 'maxConsecutiveLosses',
+              'maxDrawdownPct', 'watchedSymbols', 'updatedAt'
+            ])
+          );
+
+        allow delete: if false;
+      }
+
+      // ---- Immutable Closed Trade Backup Records ----
+      match /trades/{tradeId} {
+        allow get: if isValidId(userId) && isValidId(tradeId) && (isOwner(userId) || isAdmin());
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isValidId(userId)
+          && isValidId(tradeId)
+          && isOwner(userId)
+          && isValidClosedTrade(incoming(), userId, tradeId)
+          && incoming().createdAt == request.time
+          && parentUserExists(userId);
+
+        allow update, delete: if false;
+      }
+    }
+  }
+}

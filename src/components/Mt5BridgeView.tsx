@@ -276,7 +276,12 @@ export function Mt5BridgeView({
         setBrokerSavedNote(`Selected ${broker.name}${broker.id === 'custom_mt5' ? '' : ` (${broker.sampleServer})`}`);
         setPickerOpen(false);
         setTimeout(() => setBrokerSavedNote(null), 2600);
+      } else {
+        const errData = await res.json().catch(() => ({}));
+        setBrokerSavedNote(errData?.error || 'Could not save broker selection. Please try again.');
       }
+    } catch {
+      setBrokerSavedNote('Network error while saving broker selection.');
     } finally {
       setSavingBroker(false);
     }
@@ -473,10 +478,10 @@ export function Mt5BridgeView({
       </div>
 
       {/* 01 Select Broker Inline Card (matches Photo 2) */}
-      <div className="rounded-3xl border border-[#e3dfd7] dark:border-slate-800 bg-white dark:bg-[#0f141f] p-5 shadow-sm space-y-4">
+      <div className="rounded-3xl border border-[#e3dfd7] dark:border-slate-800 bg-white dark:bg-[#0f141f] p-4 sm:p-5 shadow-sm space-y-4 overflow-hidden min-w-0">
         <div>
           <div className="flex items-center gap-2.5">
-            <span className="inline-flex items-center justify-center w-6 h-6 rounded-lg bg-[#f2f0ec] dark:bg-slate-800 text-[11px] font-bold font-mono text-slate-700 dark:text-slate-200">
+            <span className="inline-flex items-center justify-center w-6 h-6 rounded-lg bg-[#f2f0ec] dark:bg-slate-800 text-[11px] font-bold font-mono text-slate-700 dark:text-slate-200 shrink-0">
               01
             </span>
             <h3 className="text-base font-bold text-slate-900 dark:text-white">
@@ -489,7 +494,7 @@ export function Mt5BridgeView({
         </div>
 
         {/* 6 Featured Liquidity Brokers Row (Exness, JustMarkets, IC Markets, XM, Pepperstone, FBS) */}
-        <div className="grid grid-cols-3 sm:grid-cols-6 gap-2.5">
+        <div className="grid grid-cols-3 sm:grid-cols-6 gap-2 sm:gap-2.5 min-w-0">
           {['exness', 'justmarkets', 'ic_markets', 'xm', 'pepperstone', 'fbs']
             .map((id) => BROKER_MAP[id])
             .filter(Boolean)
@@ -501,12 +506,17 @@ export function Mt5BridgeView({
                   type="button"
                   disabled={savingBroker}
                   onClick={() => handleSelectBroker(broker)}
-                  className={`flex flex-col items-center justify-center gap-2 rounded-2xl border py-3 px-2 transition-all ${
+                  className={`relative min-w-0 w-full flex flex-col items-center justify-center gap-2 rounded-2xl border py-3 px-1.5 sm:px-2 transition-all ${
                     selected
                       ? 'border-slate-900 bg-white dark:border-emerald-500 dark:bg-slate-800/80 shadow-sm ring-1 ring-slate-900/10 dark:ring-emerald-500/20'
                       : 'border-[#e6e2da] dark:border-slate-800 bg-[#f9f8f5] dark:bg-slate-900/50 hover:bg-white dark:hover:bg-slate-800'
                   }`}
                 >
+                  {selected && (
+                    <span className="absolute top-1.5 right-1.5 w-4 h-4 rounded-full bg-emerald-600 text-white flex items-center justify-center">
+                      <Check className="w-2.5 h-2.5" />
+                    </span>
+                  )}
                   <BrokerLogo brokerId={broker.id} name={broker.name} size="md" />
                   <span className="text-[11px] font-semibold text-slate-800 dark:text-slate-200 truncate max-w-full">
                     {broker.name.replace(' Markets', ' Mkts').replace('Pepperstone', 'Pepperst.')}
@@ -517,7 +527,7 @@ export function Mt5BridgeView({
         </div>
 
         {/* Selected Broker Banner */}
-        <div className="rounded-2xl border border-[#e6e2da] dark:border-slate-800 bg-[#f9f8f5] dark:bg-slate-900/60 px-4 py-3 flex items-center justify-between gap-3">
+        <div className="rounded-2xl border border-[#e6e2da] dark:border-slate-800 bg-[#f9f8f5] dark:bg-slate-900/60 px-3.5 sm:px-4 py-3 flex items-center justify-between gap-3 min-w-0">
           <div className="flex items-center gap-3 min-w-0">
             <BrokerLogo brokerId={mt5.selectedBrokerId} name={mt5.selectedBrokerName} size="md" />
             <div className="min-w-0">
@@ -525,16 +535,24 @@ export function Mt5BridgeView({
                 Selected Broker
               </div>
               <div className="text-sm font-bold text-slate-900 dark:text-white truncate">
-                {mt5.selectedBrokerName === 'Not Configured' ? 'None selected' : mt5.selectedBrokerName}
+                {mt5.selectedBrokerName === 'Not Configured' ? 'None selected — tap a broker above' : mt5.selectedBrokerName}
               </div>
+              {mt5.selectedBrokerName !== 'Not Configured' && (mt5.selectedBrokerServer || mt5.brokerServer) && (
+                <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate">
+                  {mt5.brokerServer || mt5.selectedBrokerServer}
+                </div>
+              )}
             </div>
           </div>
           <button
             type="button"
-            onClick={() => setBrokerSearch('')}
-            className="text-xs font-semibold text-slate-700 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white px-2.5 py-1.5 rounded-lg hover:bg-white dark:hover:bg-slate-800 transition-colors"
+            onClick={() => {
+              setBrokerSearch('');
+              setPickerOpen(true);
+            }}
+            className="shrink-0 whitespace-nowrap text-xs font-semibold text-slate-700 dark:text-slate-200 hover:text-slate-900 dark:hover:text-white px-3 py-1.5 rounded-xl border border-[#ded9cf] dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 transition-colors"
           >
-            {brokerSearch ? 'Clear' : 'All'}
+            Browse All
           </button>
         </div>
 
@@ -551,7 +569,7 @@ export function Mt5BridgeView({
         </div>
 
         {/* 2-Column Scrollable Broker Grid (matches Photo 2) */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-[250px] overflow-y-auto pr-1">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-[250px] overflow-y-auto pr-1 min-w-0">
           {filteredBrokers.slice(0, 24).map((broker) => {
             const active = mt5.selectedBrokerId === broker.id;
             return (
@@ -560,7 +578,7 @@ export function Mt5BridgeView({
                 type="button"
                 disabled={savingBroker}
                 onClick={() => handleSelectBroker(broker)}
-                className={`flex items-center gap-3 rounded-2xl border px-3.5 py-2.5 text-left transition-all ${
+                className={`min-w-0 w-full flex items-center gap-3 rounded-2xl border px-3.5 py-2.5 text-left transition-all ${
                   active
                     ? 'border-slate-900 dark:border-emerald-500 bg-[#f4f2ee] dark:bg-slate-800'
                     : 'border-[#e8e4dc] dark:border-slate-800 bg-white dark:bg-slate-900/40 hover:bg-[#f9f8f5] dark:hover:bg-slate-800/60'
@@ -587,7 +605,11 @@ export function Mt5BridgeView({
         </div>
 
         {brokerSavedNote && (
-          <div className="rounded-xl border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/30 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300">
+          <div className={`rounded-xl border px-3 py-2 text-xs ${
+            brokerSavedNote.toLowerCase().includes('error') || brokerSavedNote.toLowerCase().includes('could not')
+              ? 'border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/30 text-rose-700 dark:text-rose-300'
+              : 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300'
+          }`}>
             {brokerSavedNote}
           </div>
         )}
@@ -600,13 +622,13 @@ export function Mt5BridgeView({
           <div className="space-y-1 text-xs text-amber-900 dark:text-amber-200">
             <p className="font-semibold">
               {isLegacyEa
-                ? `Connected MT5 EA is outdated (${mt5.eaVersion ? `v${mt5.eaVersion}` : 'legacy pre-v2.50'})`
+                ? `Connected MT5 EA is outdated (${mt5.eaVersion ? `v${mt5.eaVersion}` : 'legacy pre-v2.60'})`
                 : 'Live broker quotes are not synced yet'}
             </p>
             <p className="text-amber-800 dark:text-amber-300 leading-relaxed">
               {isLegacyEa
-                ? 'Older EA builds caused "invalid stops" and "invalid order" rejections because real market prices, digits, and stops levels were not synced. Ask your Admin to compile and attach VortexDesk_Bridge.mq5 v2.50 in MetaEditor 5 (F7).'
-                : 'Your EA connected without sending live Market Watch quotes yet. Keep your target symbols visible in Market Watch and make sure VortexDesk_Bridge.mq5 v2.50 is attached.'}
+                ? 'Older EA builds did not sync live open positions or enforce your Max Open Trades cap inside MT5. Ask your Admin to compile and attach VortexDesk_Bridge.mq5 v2.60 in MetaEditor 5 (F7).'
+                : 'Your EA connected without sending live Market Watch quotes yet. Keep your target symbols visible in Market Watch and make sure VortexDesk_Bridge.mq5 v2.60 is attached.'}
             </p>
           </div>
         </div>
@@ -1083,8 +1105,8 @@ export function Mt5BridgeView({
           <h3 className="text-sm font-semibold text-slate-900 dark:text-white">Quick Connection Checklist</h3>
           <ol className="space-y-2.5 text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
             <li>
-              <strong className="font-semibold text-slate-900 dark:text-white">1. Compile EA v2.50:</strong> Save{' '}
-              <span className="font-mono">VortexDesk_Bridge.mq5</span> v2.50 in <span className="font-mono">MQL5/Experts/</span> and press <strong>F7</strong>. Syncs real broker quotes, digits, stops/freeze levels, and volume rules on every heartbeat so orders pass broker stop validation.
+              <strong className="font-semibold text-slate-900 dark:text-white">1. Compile EA v2.60:</strong> Save{' '}
+              <span className="font-mono">VortexDesk_Bridge.mq5</span> v2.60 in <span className="font-mono">MQL5/Experts/</span> and press <strong>F7</strong>. Syncs real broker quotes, open positions, stops levels, and enforces your Max Open Trades limit inside MT5.
             </li>
             <li>
               <strong className="font-semibold text-slate-900 dark:text-white">2. Allow App URL:</strong> In MT5{' '}

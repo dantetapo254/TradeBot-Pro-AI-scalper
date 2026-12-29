@@ -164,6 +164,10 @@ export class ScalpingEngine {
   private usingEnvSecret = false;
   private eaVersion: string | null = null;
   private brokerQuotes = new Map<string, BrokerQuoteSnapshot>();
+  private mt5ReportedOpenCount: number | null = null;
+  private mt5ReportedPositionsAt: number | null = null;
+  private mt5HasPositionsArraySync = false;
+  private lastPositionLimitHitAt = 0;
   private setupStatus: 'none' | 'pending' | 'configured' = 'none';
   private setupRequestedAt: number | null = null;
   private adminSetupNote: string | null = null;
@@ -639,10 +643,28 @@ export class ScalpingEngine {
 
   private manageOpenPositions(now: number): void {
     const toClose: { pos: OpenPosition; reason: ClosedTrade['closeReason'] }[] = [];
+    const hasFreshMt5Sync =
+      this.mt5HasPositionsArraySync &&
+      this.mt5ReportedPositionsAt !== null &&
+      now - this.mt5ReportedPositionsAt < 20_000;
 
     for (const pos of this.positions) {
       const state = this.symbols.get(pos.symbol);
       if (!state) continue;
+
+      // Never run fake simulated TP/SL/reversal math against real MT5 live orders
+      if (pos.executionMode === 'mt5_live') {
+        if (pos.mt5Ticket === null) continue;
+        if (
+          hasFreshMt5Sync &&
+          this.riskSettings.quickProfitEnabled &&
+          this.riskSettings.quickProfitUsd > 0 &&
+          pos.unrealizedPnl >= this.riskSettings.quickProfitUsd
+        ) {
+          toClose.push({ pos, reason: 'TP' });
+        }
+        continue;
+      }
 
       const exitQuote = pos.side === 'BUY' ? state.bid : state.ask;
       pos.currentPrice = exitQuote;
@@ -724,7 +746,9 @@ export class ScalpingEngine {
     }
 
     // Collective Profit Target Cycle: when combined floating P/L of all open trades hits target (e.g. $5), close ALL and open fresh ones
+    const canEvaluateCollective = this.executionMode !== 'mt5_live' || hasFreshMt5Sync;
     if (
+      canEvaluateCollective &&
       this.riskSettings.collectiveProfitEnabled &&
       this.riskSettings.collectiveProfitTargetUsd > 0 &&
       this.positions.length > 0 &&
@@ -829,12 +853,10 @@ export class ScalpingEngine {
 
     for (const cand of candidates) {
       if (opened >= count) break;
+      if (this.countActiveTrades() >= this.riskSettings.maxConcurrentTrades) break;
       const state = this.symbols.get(cand.symbol);
       if (!state) continue;
-      const hasConflict = this.riskSettings.allowHedging
-        ? this.positions.some((p) => p.symbol === cand.symbol && p.side === cand.side)
-        : this.positions.some((p) => p.symbol === cand.symbol);
-      if (hasConflict) continue;
+      if (this.hasActiveSymbolConflict(cand.symbol, cand.side)) continue;
 
       const cfg = state.config;
       const entry = cand.side === 'BUY' ? state.ask : state.bid;
@@ -1028,16 +1050,17 @@ export class ScalpingEngine {
       this.emit('signal', signal);
 
       // Prevent duplicate same-side stacking; allow opposite-side hedges when allowHedging is enabled
-      const hasConflict = this.riskSettings.allowHedging
-        ? this.positions.some((p) => p.symbol === sym && p.side === evalResult.side)
-        : this.positions.some((p) => p.symbol === sym);
+      const hasConflict = this.hasActiveSymbolConflict(sym, evalResult.side);
+      const brokerLimitCooldown =
+        this.executionMode === 'mt5_live' && now - this.lastPositionLimitHitAt < 30_000;
 
-      // Check auto-execution eligibility
+      // Check auto-execution eligibility strictly against active (tracked + MT5-reported + pending) count
       const canAutoTrade =
         this.botRunning &&
         !this.botPaused &&
         !this.circuitBreakerTripped &&
-        this.positions.length < this.riskSettings.maxConcurrentTrades &&
+        !brokerLimitCooldown &&
+        this.countActiveTrades() < this.riskSettings.maxConcurrentTrades &&
         !hasConflict &&
         evalResult.confidence >= this.riskSettings.minConfidence &&
         spreadRatio <= this.riskSettings.maxSpreadMultiplier &&
@@ -1058,19 +1081,20 @@ export class ScalpingEngine {
 
         if (this.executionMode === 'mt5_live') {
           const mt5Status = this.getMt5Status();
-          const recentLiveCount = this.mt5Commands.filter(
-            (c) => c.type === 'OPEN' && (c.status === 'queued' || c.status === 'dispatched')
-          ).length;
-          if (mt5Status.connected && mt5Status.accountMatched !== false && recentLiveCount < this.riskSettings.maxConcurrentTrades) {
-            this.enqueueLiveMt5Order({
-              symbol: sym,
-              side: evalResult.side,
-              lotSize: lots,
-              stopLoss: sl,
-              takeProfit: tp,
-              strategyLabel: evalResult.strategyLabel,
-            });
-            signal.status = 'executed';
+          if (mt5Status.connected && mt5Status.accountMatched !== false) {
+            try {
+              this.enqueueLiveMt5Order({
+                symbol: sym,
+                side: evalResult.side,
+                lotSize: lots,
+                stopLoss: sl,
+                takeProfit: tp,
+                strategyLabel: evalResult.strategyLabel,
+              });
+              signal.status = 'executed';
+            } catch {
+              // Hard trade limit or conflict blocked this entry
+            }
           }
         } else {
           this.openPositionInternal({
@@ -1086,6 +1110,60 @@ export class ScalpingEngine {
         }
       }
     }
+  }
+
+  private normalizeSymbolKey(raw: string): string {
+    const clean = raw.trim().toUpperCase();
+    if (this.symbolSuffix) {
+      const suf = this.symbolSuffix.toUpperCase();
+      if (clean.endsWith(suf) && clean.length > suf.length) {
+        return clean.slice(0, -suf.length);
+      }
+    }
+    return clean.split('.')[0];
+  }
+
+  private countActiveTrades(): number {
+    if (this.executionMode !== 'mt5_live') {
+      return this.positions.length;
+    }
+    const now = Date.now();
+    const liveTracked = this.positions.filter((p) => p.executionMode === 'mt5_live');
+    const trackedIds = new Set(liveTracked.map((p) => p.id));
+    const unlinkedPending = this.mt5Commands.filter(
+      (c) =>
+        c.type === 'OPEN' &&
+        (c.status === 'queued' || c.status === 'dispatched') &&
+        now - c.createdAt < 60_000 &&
+        (!c.positionId || !trackedIds.has(c.positionId))
+    ).length;
+    const freshReported =
+      this.mt5ReportedPositionsAt !== null &&
+      now - this.mt5ReportedPositionsAt < 20_000 &&
+      this.mt5ReportedOpenCount !== null
+        ? this.mt5ReportedOpenCount
+        : 0;
+    return Math.max(liveTracked.length, freshReported) + unlinkedPending;
+  }
+
+  private hasActiveSymbolConflict(symbol: string, side: OrderSide): boolean {
+    const targetKey = this.normalizeSymbolKey(symbol);
+    const now = Date.now();
+    const posConflict = this.riskSettings.allowHedging
+      ? this.positions.some((p) => this.normalizeSymbolKey(p.symbol) === targetKey && p.side === side)
+      : this.positions.some((p) => this.normalizeSymbolKey(p.symbol) === targetKey);
+    if (posConflict) return true;
+
+    if (this.executionMode === 'mt5_live') {
+      return this.mt5Commands.some((c) => {
+        if (c.type !== 'OPEN') return false;
+        if (c.status !== 'queued' && c.status !== 'dispatched') return false;
+        if (now - c.createdAt >= 60_000) return false;
+        if (this.normalizeSymbolKey(c.symbol) !== targetKey) return false;
+        return this.riskSettings.allowHedging ? c.side === side : true;
+      });
+    }
+    return false;
   }
 
   public enqueueLiveMt5Order(params: {
@@ -1105,6 +1183,13 @@ export class ScalpingEngine {
     }
     if (mt5Status.accountMatched === false) {
       throw new Error(mt5Status.accountMismatchMessage || 'Connected MT5 account does not match your linked login/server.');
+    }
+
+    const activeCount = this.countActiveTrades();
+    if (activeCount >= this.riskSettings.maxConcurrentTrades) {
+      throw new Error(
+        `Max open trades limit reached (${activeCount}/${this.riskSettings.maxConcurrentTrades}). Close a trade or raise Max Open Trades in Bot Config.`
+      );
     }
 
     const cfg = state.config;
@@ -1197,6 +1282,30 @@ export class ScalpingEngine {
       slDistance = roundToDigits(point * 25);
     }
 
+    const now = Date.now();
+    const position: OpenPosition = {
+      id: `POS-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
+      mt5Ticket: null,
+      symbol: cfg.symbol,
+      side: params.side,
+      lotSize: cleanLots,
+      entryPrice: useLiveQuote ? roundToDigits(entry) : entry,
+      currentPrice: useLiveQuote ? roundToDigits(entry) : entry,
+      stopLoss,
+      takeProfit,
+      initialRiskUsd: Math.round(slDistance * cleanLots * cfg.contractSize * 100) / 100,
+      unrealizedPnl: 0,
+      unrealizedPnlPct: 0,
+      strategy: this.riskSettings.activeStrategy,
+      strategyLabel: params.strategyLabel || 'Live MT5 Order',
+      openedAt: now,
+      executionMode: 'mt5_live',
+      executionLatencyMs: this.mt5PingMs ?? 20,
+      trailingActive: false,
+      breakEvenMoved: false,
+      peakPnl: 0,
+    };
+
     const cmd: Mt5OrderCommand = {
       id: `CMD-${crypto.randomBytes(4).toString('hex').toUpperCase()}`,
       type: 'OPEN',
@@ -1208,19 +1317,23 @@ export class ScalpingEngine {
       takeProfit,
       slDistance,
       tpDistance,
+      positionId: position.id,
       strategy: params.strategyLabel || 'Live MT5 Order',
-      createdAt: Date.now(),
+      createdAt: now,
       status: 'queued',
     };
+    this.positions.unshift(position);
     this.mt5Commands.unshift(cmd);
     if (this.mt5Commands.length > 100) this.mt5Commands.pop();
-    state.lastTradeAt = Date.now();
+    state.lastTradeAt = now;
+    this.persistState();
+    this.emit('trade_open', position);
     this.emit('alert', {
-      id: `ALT-${Date.now()}`,
+      id: `ALT-${now}`,
       severity: 'success',
       title: `Queued MT5 ${cmd.side} ${cmd.symbol}`,
-      message: `${cmd.lotSize?.toFixed(2)} lots dispatched${useLiveQuote ? ' (broker-synced stops)' : ' (live-tick stops)'} to ${mt5Status.brokerServer || mt5Status.selectedBrokerName}.`,
-      timestamp: Date.now(),
+      message: `${cmd.lotSize?.toFixed(2)} lots dispatched (${this.countActiveTrades()}/${this.riskSettings.maxConcurrentTrades} active) to ${mt5Status.brokerServer || mt5Status.selectedBrokerName}.`,
+      timestamp: now,
     });
     return cmd;
   }
@@ -1952,6 +2065,8 @@ export class ScalpingEngine {
     balance?: number;
     leverage?: string;
     pingMs?: number;
+    openPositions?: number;
+    positions?: unknown[];
     quotes?: unknown[];
   }): void {
     const now = Date.now();
@@ -1962,9 +2077,18 @@ export class ScalpingEngine {
     if (typeof payload.login === 'string') this.mt5AccountLogin = payload.login.slice(0, 32);
     if (typeof payload.server === 'string') this.mt5BrokerServer = payload.server.slice(0, 64);
     if (typeof payload.equity === 'number' && Number.isFinite(payload.equity)) this.mt5AccountEquity = payload.equity;
-    if (typeof payload.balance === 'number' && Number.isFinite(payload.balance)) this.mt5AccountBalance = payload.balance;
+    if (typeof payload.balance === 'number' && Number.isFinite(payload.balance)) {
+      this.mt5AccountBalance = payload.balance;
+      if (this.mt5SessionStartBalance === null) {
+        this.mt5SessionStartBalance = payload.balance;
+      }
+    }
     if (typeof payload.leverage === 'string') this.mt5AccountLeverage = payload.leverage.slice(0, 16);
     if (typeof payload.pingMs === 'number' && Number.isFinite(payload.pingMs)) this.mt5PingMs = Math.max(0, Math.round(payload.pingMs));
+    if (typeof payload.openPositions === 'number' && Number.isFinite(payload.openPositions) && payload.openPositions >= 0) {
+      this.mt5ReportedOpenCount = Math.round(payload.openPositions);
+      this.mt5ReportedPositionsAt = now;
+    }
     if (Array.isArray(payload.quotes)) {
       const cap = Math.min(payload.quotes.length, 64);
       for (let i = 0; i < cap; i++) {
@@ -1992,6 +2116,108 @@ export class ScalpingEngine {
         };
         this.brokerQuotes.set(sym.toLowerCase(), entry);
       }
+    }
+    if (Array.isArray(payload.positions)) {
+      this.syncLiveMt5Positions(payload.positions, now);
+    }
+  }
+
+  private resolveInstrumentByBrokerSymbol(rawSym: string): string {
+    const key = this.normalizeSymbolKey(rawSym);
+    for (const [sym, st] of this.symbols.entries()) {
+      if (this.normalizeSymbolKey(sym) === key || this.normalizeSymbolKey(st.config.mt5Symbol) === key) {
+        return sym;
+      }
+    }
+    return rawSym.trim().toUpperCase();
+  }
+
+  private syncLiveMt5Positions(rawList: unknown[], now: number): void {
+    this.mt5HasPositionsArraySync = true;
+    this.mt5ReportedPositionsAt = now;
+    const cap = Math.min(rawList.length, 100);
+    const liveByTicket = new Map<number, OpenPosition>();
+    const activeTickets = new Set<number>();
+
+    for (const p of this.positions) {
+      if (p.executionMode === 'mt5_live' && p.mt5Ticket !== null) {
+        liveByTicket.set(p.mt5Ticket, p);
+      }
+    }
+
+    const synced: OpenPosition[] = [];
+    for (let i = 0; i < cap; i++) {
+      const item = rawList[i] as Record<string, unknown>;
+      if (!item) continue;
+      const ticket = Number(item.ticket);
+      const rawSym = typeof item.symbol === 'string' ? item.symbol.trim() : '';
+      const side = item.side === 'BUY' || item.side === 'SELL' ? item.side : null;
+      const volume = Number(item.volume);
+      const openPrice = Number(item.openPrice);
+      const currentPrice = Number(item.currentPrice);
+      const sl = Number(item.sl);
+      const tp = Number(item.tp);
+      const profit = Number(item.profit);
+      if (!Number.isFinite(ticket) || ticket <= 0 || !rawSym || !side) continue;
+
+      activeTickets.add(ticket);
+      const existing = liveByTicket.get(ticket);
+      const resolvedSym = this.resolveInstrumentByBrokerSymbol(rawSym);
+      if (existing) {
+        existing.symbol = resolvedSym;
+        existing.side = side;
+        if (Number.isFinite(volume) && volume > 0) existing.lotSize = volume;
+        if (Number.isFinite(openPrice) && openPrice > 0) existing.entryPrice = openPrice;
+        if (Number.isFinite(currentPrice) && currentPrice > 0) existing.currentPrice = currentPrice;
+        if (Number.isFinite(sl) && sl >= 0) existing.stopLoss = sl;
+        if (Number.isFinite(tp) && tp >= 0) existing.takeProfit = tp;
+        if (Number.isFinite(profit)) {
+          existing.unrealizedPnl = Math.round(profit * 100) / 100;
+          const baseBal = this.mt5AccountBalance && this.mt5AccountBalance > 0 ? this.mt5AccountBalance : this.balance;
+          existing.unrealizedPnlPct = Math.round((existing.unrealizedPnl / Math.max(baseBal, 1)) * 10000) / 100;
+          if (existing.unrealizedPnl > existing.peakPnl) existing.peakPnl = existing.unrealizedPnl;
+        }
+        synced.push(existing);
+      } else {
+        const baseBal = this.mt5AccountBalance && this.mt5AccountBalance > 0 ? this.mt5AccountBalance : this.balance;
+        const cleanProfit = Number.isFinite(profit) ? Math.round(profit * 100) / 100 : 0;
+        synced.push({
+          id: `MT5-${ticket}`,
+          mt5Ticket: ticket,
+          symbol: resolvedSym,
+          side,
+          lotSize: Number.isFinite(volume) && volume > 0 ? volume : 0.01,
+          entryPrice: Number.isFinite(openPrice) && openPrice > 0 ? openPrice : 0,
+          currentPrice: Number.isFinite(currentPrice) && currentPrice > 0 ? currentPrice : (Number.isFinite(openPrice) ? openPrice : 0),
+          stopLoss: Number.isFinite(sl) && sl >= 0 ? sl : 0,
+          takeProfit: Number.isFinite(tp) && tp >= 0 ? tp : 0,
+          initialRiskUsd: 0,
+          unrealizedPnl: cleanProfit,
+          unrealizedPnlPct: Math.round((cleanProfit / Math.max(baseBal, 1)) * 10000) / 100,
+          strategy: this.riskSettings.activeStrategy,
+          strategyLabel: 'MT5 Live',
+          openedAt: now,
+          executionMode: 'mt5_live',
+          executionLatencyMs: this.mt5PingMs ?? 0,
+          trailingActive: false,
+          breakEvenMoved: false,
+          peakPnl: Math.max(0, cleanProfit),
+        });
+      }
+    }
+
+    // Keep paper positions and brand-new unacknowledged live orders (< 20s old)
+    const kept = this.positions.filter((p) => {
+      if (p.executionMode !== 'mt5_live') return true;
+      if (p.mt5Ticket === null && now - p.openedAt < 20_000) return true;
+      return false;
+    });
+
+    this.positions = [...synced, ...kept];
+    if (this.mt5ReportedOpenCount === null || this.mt5ReportedOpenCount < activeTickets.size) {
+      this.mt5ReportedOpenCount = activeTickets.size;
+    } else {
+      this.mt5ReportedOpenCount = rawList.length;
     }
   }
 
@@ -2093,6 +2319,25 @@ export class ScalpingEngine {
     if (typeof payload.brokerMessage === 'string') cmd.brokerMessage = payload.brokerMessage.slice(0, 160);
     if (typeof payload.latencyMs === 'number' && Number.isFinite(payload.latencyMs)) cmd.latencyMs = payload.latencyMs;
 
+    if (payload.status === 'rejected' && cmd.type === 'OPEN') {
+      if (cmd.positionId) {
+        this.positions = this.positions.filter((p) => p.id !== cmd.positionId);
+      }
+      const msg = (payload.brokerMessage || '').toLowerCase();
+      if (msg.includes('limit positions') || msg.includes('positions limit') || msg.includes('volume limit') || msg.includes('10033')) {
+        this.lastPositionLimitHitAt = Date.now();
+        this.emit('alert', {
+          id: `PL-${Date.now()}`,
+          severity: 'error',
+          title: 'MT5 Position Limit Reached',
+          message: 'Your broker rejected an order with [limit positions]. Auto-entries paused for 30s — close old MT5 trades or check Max Open Trades.',
+          timestamp: Date.now(),
+        });
+      }
+      this.persistState();
+      return cmd;
+    }
+
     if (cmd.positionId && payload.status === 'filled' && typeof payload.mt5Ticket === 'number') {
       const pos = this.positions.find((p) => p.id === cmd.positionId);
       if (pos) {
@@ -2103,6 +2348,7 @@ export class ScalpingEngine {
         if (typeof payload.latencyMs === 'number' && Number.isFinite(payload.latencyMs)) {
           pos.executionLatencyMs = payload.latencyMs;
         }
+        this.persistState();
       }
     }
     return cmd;
@@ -2111,6 +2357,10 @@ export class ScalpingEngine {
   public getQuickProfitTargetForMt5(): number {
     if (!this.riskSettings.quickProfitEnabled) return 0;
     return Math.max(0, Number(this.riskSettings.quickProfitUsd) || 0);
+  }
+
+  public getMaxConcurrentTradesForMt5(): number {
+    return Math.max(1, Math.min(100, Math.round(this.riskSettings.maxConcurrentTrades || 1)));
   }
 
   public redactSnapshotForRole(snapshot: BotSnapshot, _role: 'admin' | 'trader'): BotSnapshot {

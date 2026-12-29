@@ -1139,6 +1139,7 @@ app.get('/api/mt5/orders', requireMt5Auth, (req: AuthedRequest, res: Response) =
   res.json({
     commands,
     quickProfitUsd: mt5Engine.getQuickProfitTargetForMt5(),
+    maxOpenTrades: mt5Engine.getMaxConcurrentTradesForMt5(),
     serverTime: Date.now(),
   });
 });
