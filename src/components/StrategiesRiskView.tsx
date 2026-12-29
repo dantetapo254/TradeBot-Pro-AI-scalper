@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Loader2, Play, Plus, ShieldAlert, Zap } from 'lucide-react';
 import { INSTRUMENTS, STRATEGIES } from '../lib/instruments';
 import { formatUsd } from '../lib/format';
@@ -95,12 +95,21 @@ export function StrategiesRiskView({
   onAddCustomInstrument,
   apiFetch,
 }: StrategiesRiskViewProps) {
-  const [draft, setDraft] = useState<RiskSettings>(snapshot.riskSettings);
+  const [draft, setDraftRaw] = useState<RiskSettings>(snapshot.riskSettings);
   const [numInputs, setNumInputs] = useState<Record<NumericFieldKey, string>>(() =>
     toNumericStrings(snapshot.riskSettings)
   );
   const [saving, setSaving] = useState(false);
   const [savedToast, setSavedToast] = useState(false);
+  const [isDirty, setIsDirty] = useState(false);
+  const dirtyRef = useRef(false);
+  const lastSyncedJsonRef = useRef<string>(JSON.stringify(snapshot.riskSettings));
+
+  const setDraft: typeof setDraftRaw = (value) => {
+    dirtyRef.current = true;
+    setIsDirty(true);
+    setDraftRaw(value);
+  };
 
   // Symbol selection & custom currency/symbol form
   const [assetFilter, setAssetFilter] = useState<'All' | AssetCategory>('All');
@@ -120,12 +129,24 @@ export function StrategiesRiskView({
   const [btLoading, setBtLoading] = useState(false);
   const [btResult, setBtResult] = useState<BacktestResult | null>(null);
 
+  const patchDraft = (updater: (prev: RiskSettings) => RiskSettings) => {
+    dirtyRef.current = true;
+    setIsDirty(true);
+    setDraft(updater);
+  };
+
   useEffect(() => {
-    setDraft(snapshot.riskSettings);
-    setNumInputs(toNumericStrings(snapshot.riskSettings));
+    const serialized = JSON.stringify(snapshot.riskSettings);
+    if (!dirtyRef.current && serialized !== lastSyncedJsonRef.current) {
+      lastSyncedJsonRef.current = serialized;
+      setDraftRaw(snapshot.riskSettings);
+      setNumInputs(toNumericStrings(snapshot.riskSettings));
+    }
   }, [snapshot.riskSettings]);
 
   const setNumField = (key: NumericFieldKey, value: string) => {
+    dirtyRef.current = true;
+    setIsDirty(true);
     setNumInputs((prev) => ({ ...prev, [key]: value }));
     const parsed = Number(value);
     if (value.trim() !== '' && Number.isFinite(parsed)) {
@@ -165,14 +186,17 @@ export function StrategiesRiskView({
         maxDailyLossUsd: clampOrFallback(numInputs.maxDailyLossUsd, draft.maxDailyLossUsd, 0, 10_000_000),
         maxConsecutiveLosses: clampOrFallback(numInputs.maxConsecutiveLosses, draft.maxConsecutiveLosses, 0, 100, true),
         maxDrawdownPct: clampOrFallback(numInputs.maxDrawdownPct, draft.maxDrawdownPct, 0, 100),
-        autoFlattenOnLossLimit: Boolean(draft.autoFlattenOnLossLimit),
+        autoFlattenOnLossLimit: false,
         dailyProfitTargetUsd: clampOrFallback(numInputs.dailyProfitTargetUsd, draft.dailyProfitTargetUsd, 0, 10_000_000),
         minConfidence: clampOrFallback(numInputs.minConfidence, draft.minConfidence, 1, 100),
         cooldownSec: clampOrFallback(numInputs.cooldownSec, draft.cooldownSec, 0, 86_400),
         maxSpreadMultiplier: clampOrFallback(numInputs.maxSpreadMultiplier, draft.maxSpreadMultiplier, 0.5, 50),
       };
       await onSaveSettings(payload);
-      setDraft(payload);
+      lastSyncedJsonRef.current = JSON.stringify(payload);
+      dirtyRef.current = false;
+      setIsDirty(false);
+      setDraftRaw(payload);
       setNumInputs(toNumericStrings(payload));
       setSavedToast(true);
       setTimeout(() => setSavedToast(false), 2200);
@@ -247,14 +271,30 @@ export function StrategiesRiskView({
           </p>
         </div>
 
-        <button
-          onClick={handleSave}
-          disabled={saving}
-          className="inline-flex items-center gap-1.5 rounded-md bg-slate-900 dark:bg-sky-600 hover:bg-slate-800 dark:hover:bg-sky-500 disabled:opacity-60 text-white px-4 py-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
-        >
-          {savedToast ? <Check className="w-3.5 h-3.5" /> : null}
-          {saving ? 'Saving...' : savedToast ? 'Settings Saved' : 'Save Settings'}
-        </button>
+        <div className="flex items-center gap-2 shrink-0">
+          {isDirty && (
+            <button
+              type="button"
+              onClick={() => {
+                dirtyRef.current = false;
+                setIsDirty(false);
+                setDraftRaw(snapshot.riskSettings);
+                setNumInputs(toNumericStrings(snapshot.riskSettings));
+              }}
+              className="rounded-md border border-slate-300 dark:border-slate-700 px-3 py-2 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+            >
+              Discard
+            </button>
+          )}
+          <button
+            onClick={handleSave}
+            disabled={saving}
+            className="inline-flex items-center gap-1.5 rounded-md bg-slate-900 dark:bg-sky-600 hover:bg-slate-800 dark:hover:bg-sky-500 disabled:opacity-60 text-white px-4 py-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+          >
+            {savedToast ? <Check className="w-3.5 h-3.5" /> : null}
+            {saving ? 'Saving...' : savedToast ? 'Settings Saved' : isDirty ? 'Save Changes' : 'Save Settings'}
+          </button>
+        </div>
       </div>
 
       {/* Fast Small-Profit Scalping Cycle Card */}
@@ -394,17 +434,17 @@ export function StrategiesRiskView({
         </div>
       </div>
 
-      {/* Prolonged-Loss Protection & Session Terminator Card */}
-      <div className="rounded-3xl border border-rose-200/80 dark:border-rose-900/60 bg-white dark:bg-[#0f141f] p-5 space-y-4 shadow-sm">
+      {/* Loss Warning Alert (Pop-Up Only) Card */}
+      <div className="rounded-3xl border border-amber-200/90 dark:border-amber-900/60 bg-white dark:bg-[#0f141f] p-5 space-y-4 shadow-sm">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-start gap-2.5">
-            <ShieldAlert className="w-5 h-5 mt-0.5 text-[#dc2626] dark:text-rose-400 shrink-0" />
+            <ShieldAlert className="w-5 h-5 mt-0.5 text-amber-600 dark:text-amber-400 shrink-0" />
             <div>
               <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-                Prolonged-Loss Protection (Auto-Terminate Session)
+                Loss Warning Alerts (Pop-Up Only)
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Choose exactly how much loss or losing streak terminates the bot session to minimize drawdowns.
+                Receive a pop-up warning when your loss, losing streak, or drawdown hits these thresholds. Your session keeps running.
               </p>
             </div>
           </div>
@@ -412,10 +452,10 @@ export function StrategiesRiskView({
             <input
               type="checkbox"
               checked={Boolean(draft.lossGuardEnabled)}
-              onChange={(e) => setDraft((p) => ({ ...p, lossGuardEnabled: e.target.checked }))}
-              className="w-4 h-4 accent-[#dc2626]"
+              onChange={(e) => patchDraft((p) => ({ ...p, lossGuardEnabled: e.target.checked }))}
+              className="w-4 h-4 accent-amber-600"
             />
-            {draft.lossGuardEnabled ? 'Guard Active' : 'Disabled'}
+            {draft.lossGuardEnabled ? 'Warnings On' : 'Off'}
           </label>
         </div>
 
@@ -512,16 +552,9 @@ export function StrategiesRiskView({
                 className="w-full rounded-xl border border-[#dcd7ce] dark:border-slate-700 bg-[#f9f7f3] dark:bg-slate-900 px-3 py-2 font-mono tabular-nums text-slate-900 dark:text-white disabled:opacity-50"
               />
             </label>
-            <label className="flex items-center justify-between gap-2 rounded-xl border border-[#e0dbd2] dark:border-slate-700 px-3 py-1.5 cursor-pointer">
-              <span className="text-slate-700 dark:text-slate-300 font-medium">Close open trades on stop</span>
-              <input
-                type="checkbox"
-                disabled={!draft.lossGuardEnabled}
-                checked={Boolean(draft.autoFlattenOnLossLimit)}
-                onChange={(e) => setDraft((p) => ({ ...p, autoFlattenOnLossLimit: e.target.checked }))}
-                className="w-4 h-4 accent-[#dc2626]"
-              />
-            </label>
+            <div className="rounded-xl border border-amber-200/80 dark:border-amber-900/50 bg-amber-50/70 dark:bg-amber-950/30 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-300">
+              Pop-up notification only — open trades are never closed automatically.
+            </div>
           </div>
         </div>
       </div>

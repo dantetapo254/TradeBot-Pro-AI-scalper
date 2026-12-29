@@ -30,6 +30,7 @@ import { AccessControlView } from './components/AccessControlView';
 import { AuthGate } from './components/AuthGate';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
+import { ForexMotivationSplash } from './components/ForexMotivationSplash';
 import { formatUsd, playDeskTone, sendBrowserNotification } from './lib/format';
 import {
   APP_THEMES,
@@ -130,6 +131,7 @@ export default function App() {
   const [themeMenuOpen, setThemeMenuOpen] = useState(false);
   const themeMenuRef = useRef<HTMLDivElement | null>(null);
   const [sessionNotice, setSessionNotice] = useState<string | null>(null);
+  const [motivationSplash, setMotivationSplash] = useState<{ awayMinutes: number } | null>(null);
   const [themeId, setThemeId] = useState<AppThemeId>(() => {
     try {
       return normalizeThemeId(localStorage.getItem('vortexdesk_theme'));
@@ -358,7 +360,9 @@ export default function App() {
   }, []);
 
   const INACTIVITY_LIMIT_MS = 30 * 60 * 1000;
+  const MIN_AWAY_SPLASH_MS = 3000;
   const LAST_ACTIVE_KEY = 'vd_last_active_at';
+  const LEFT_AT_KEY = 'vd_left_at';
 
   const handleLogout = useCallback(
     (reasonMessage?: string) => {
@@ -372,6 +376,7 @@ export default function App() {
       }).catch(() => {});
       try {
         localStorage.removeItem(LAST_ACTIVE_KEY);
+        localStorage.removeItem(LEFT_AT_KEY);
       } catch {
         // Ignore storage restrictions
       }
@@ -379,6 +384,7 @@ export default function App() {
       currentUserRef.current = null;
       setSessionToken(null);
       setCurrentUser(null);
+      setMotivationSplash(null);
       setSessionNotice(reasonMessage ?? null);
       clearPrivateUiState();
       setActiveView('dashboard');
@@ -419,6 +425,7 @@ export default function App() {
       fetch('/api/auth/logout', { method: 'POST', credentials: 'include' }).catch(() => {});
       try {
         localStorage.removeItem(LAST_ACTIVE_KEY);
+        localStorage.removeItem(LEFT_AT_KEY);
       } catch {
         // Ignore
       }
@@ -439,7 +446,17 @@ export default function App() {
         currentUserRef.current = user;
         setCurrentUser(user);
         try {
-          localStorage.setItem(LAST_ACTIVE_KEY, String(Date.now()));
+          const now = Date.now();
+          const leftRaw = localStorage.getItem(LEFT_AT_KEY);
+          const leftAt = leftRaw ? Number(leftRaw) : NaN;
+          if (Number.isFinite(leftAt)) {
+            const elapsed = now - leftAt;
+            localStorage.removeItem(LEFT_AT_KEY);
+            if (elapsed >= MIN_AWAY_SPLASH_MS && elapsed < INACTIVITY_LIMIT_MS) {
+              setMotivationSplash({ awayMinutes: Math.floor(elapsed / 60_000) });
+            }
+          }
+          localStorage.setItem(LAST_ACTIVE_KEY, String(now));
         } catch {
           // Ignore
         }
@@ -455,7 +472,7 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [INACTIVITY_LIMIT_MS]);
+  }, [INACTIVITY_LIMIT_MS, MIN_AWAY_SPLASH_MS]);
 
   // Enforce 30-minute inactivity timeout while active or when returning to the app
   const activeSessionUserId = currentUser?.id ?? null;
@@ -494,21 +511,48 @@ export default function App() {
       }
     };
 
-    const checkIdle = () => {
+    const checkIdle = (): boolean => {
       try {
         const raw = localStorage.getItem(LAST_ACTIVE_KEY);
         const last = raw ? Number(raw) : NaN;
         if (Number.isFinite(last) && Date.now() - last >= INACTIVITY_LIMIT_MS) {
           handleLogout('Signed out after 30 minutes of inactivity. Please sign in again.');
+          return true;
         }
+      } catch {
+        // Ignore
+      }
+      return false;
+    };
+
+    const markLeftAt = () => {
+      try {
+        localStorage.setItem(LEFT_AT_KEY, String(Date.now()));
       } catch {
         // Ignore
       }
     };
 
     const onVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        markLeftAt();
+        return;
+      }
       if (document.visibilityState === 'visible') {
-        checkIdle();
+        if (checkIdle()) return;
+        try {
+          const leftRaw = localStorage.getItem(LEFT_AT_KEY);
+          const leftAt = leftRaw ? Number(leftRaw) : NaN;
+          if (Number.isFinite(leftAt)) {
+            const elapsed = Date.now() - leftAt;
+            localStorage.removeItem(LEFT_AT_KEY);
+            if (elapsed >= MIN_AWAY_SPLASH_MS && elapsed < INACTIVITY_LIMIT_MS) {
+              setMotivationSplash({ awayMinutes: Math.floor(elapsed / 60_000) });
+            }
+          }
+        } catch {
+          // Ignore
+        }
       }
     };
 
@@ -516,6 +560,7 @@ export default function App() {
     for (const ev of events) {
       window.addEventListener(ev, recordActivity, { passive: true });
     }
+    window.addEventListener('pagehide', markLeftAt);
     document.addEventListener('visibilitychange', onVisibility);
     const intervalId = setInterval(checkIdle, 15_000);
 
@@ -523,17 +568,20 @@ export default function App() {
       for (const ev of events) {
         window.removeEventListener(ev, recordActivity);
       }
+      window.removeEventListener('pagehide', markLeftAt);
       document.removeEventListener('visibilitychange', onVisibility);
       clearInterval(intervalId);
     };
-  }, [activeSessionUserId, handleLogout, INACTIVITY_LIMIT_MS]);
+  }, [activeSessionUserId, handleLogout, INACTIVITY_LIMIT_MS, MIN_AWAY_SPLASH_MS]);
 
   const handleAuthenticated = useCallback(
     (session: AuthSessionPayload, notice?: string) => {
       clearPrivateUiState();
       setSessionNotice(null);
+      setMotivationSplash(null);
       try {
         localStorage.setItem(LAST_ACTIVE_KEY, String(Date.now()));
+        localStorage.removeItem(LEFT_AT_KEY);
       } catch {
         // Ignore
       }
@@ -838,7 +886,7 @@ export default function App() {
     });
     const data = await res.json();
     if (!res.ok) {
-      pushToast({ title: 'Admin Required', message: data.error || 'Only admins can switch execution mode.', tone: 'rose' });
+      pushToast({ title: 'Mode Change Failed', message: data.error || 'Could not switch execution mode.', tone: 'rose' });
       return;
     }
     setSnapshot(data.snapshot);
@@ -1369,6 +1417,7 @@ export default function App() {
               onClosePosition={handleClosePosition}
               onFlattenAll={handleFlattenAll}
               onSaveSettings={handleSaveSettings}
+              onChangeMode={handleChangeMode}
               onOpenFullChart={() => setActiveView('charts')}
               onOpenConfig={() => setActiveView('strategies')}
             />
@@ -1461,6 +1510,20 @@ export default function App() {
           );
         })}
       </nav>
+      {motivationSplash && (
+        <ForexMotivationSplash
+          returningViewLabel={activeNavLabel}
+          awayMinutes={motivationSplash.awayMinutes}
+          onContinue={() => {
+            setMotivationSplash(null);
+            try {
+              localStorage.setItem(LAST_ACTIVE_KEY, String(Date.now()));
+            } catch {
+              // Ignore
+            }
+          }}
+        />
+      )}
       <OfflineIndicator />
     </div>
   );

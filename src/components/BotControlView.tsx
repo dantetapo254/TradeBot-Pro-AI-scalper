@@ -18,6 +18,7 @@ import { STRATEGIES, STRATEGY_MAP } from '../lib/instruments';
 import { formatUsd } from '../lib/format';
 import type {
   BotSnapshot,
+  ExecutionMode,
   OrderSide,
   RiskSettings,
   StrategyId,
@@ -43,6 +44,7 @@ interface BotControlViewProps {
   onClosePosition: (id: string) => Promise<void>;
   onFlattenAll: () => Promise<void>;
   onSaveSettings: (patch: Partial<RiskSettings>) => Promise<void>;
+  onChangeMode: (mode: ExecutionMode) => Promise<void>;
   onOpenFullChart: () => void;
   onOpenConfig: () => void;
 }
@@ -68,16 +70,20 @@ export function BotControlView({
   onClosePosition,
   onFlattenAll,
   onSaveSettings,
+  onChangeMode,
   onOpenFullChart,
   onOpenConfig,
 }: BotControlViewProps) {
-  const { account, ticks, positions, riskSettings } = snapshot;
+  const { account, ticks, positions, riskSettings, mt5 } = snapshot;
   const [nowTick, setNowTick] = useState(0);
   const [configOpen, setConfigOpen] = useState(false);
-  const [busy, setBusy] = useState<'toggle' | 'pause' | 'restart' | 'save' | null>(null);
+  const [dismissedWarning, setDismissedWarning] = useState<string | null>(null);
+  const [busy, setBusy] = useState<'toggle' | 'pause' | 'restart' | 'save' | 'mode' | 'strategy' | null>(null);
 
-  // Quick inline configuration state
+  // Quick inline configuration state (ONLY hydrated when opening panel, never wiped by SSE ticks)
+  const [sizingModeInput, setSizingModeInput] = useState<'fixed' | 'dynamic_risk'>(riskSettings.sizingMode ?? 'fixed');
   const [lotInput, setLotInput] = useState(String(riskSettings.fixedLotSize ?? 0.05));
+  const [riskPctInput, setRiskPctInput] = useState(String(riskSettings.riskPerTradePct ?? 0.75));
   const [maxTradesInput, setMaxTradesInput] = useState(String(riskSettings.maxConcurrentTrades ?? 3));
   const [strategyInput, setStrategyInput] = useState<StrategyId>(riskSettings.activeStrategy);
   const [lossGuardEnabled, setLossGuardEnabled] = useState(riskSettings.lossGuardEnabled ?? true);
@@ -92,8 +98,10 @@ export function BotControlView({
     return () => clearInterval(id);
   }, []);
 
-  useEffect(() => {
+  const hydrateConfigFromSnapshot = () => {
+    setSizingModeInput(riskSettings.sizingMode ?? 'fixed');
     setLotInput(String(riskSettings.fixedLotSize ?? 0.05));
+    setRiskPctInput(String(riskSettings.riskPerTradePct ?? 0.75));
     setMaxTradesInput(String(riskSettings.maxConcurrentTrades ?? 3));
     setStrategyInput(riskSettings.activeStrategy);
     setLossGuardEnabled(riskSettings.lossGuardEnabled ?? true);
@@ -102,7 +110,15 @@ export function BotControlView({
     setQuickProfitUsd(String(riskSettings.quickProfitUsd ?? 8));
     setCollectiveEnabled(riskSettings.collectiveProfitEnabled ?? true);
     setCollectiveTargetUsd(String(riskSettings.collectiveProfitTargetUsd ?? 5));
-  }, [riskSettings]);
+  };
+
+  const toggleConfigPanel = () => {
+    setConfigOpen((prev) => {
+      const next = !prev;
+      if (next) hydrateConfigFromSnapshot();
+      return next;
+    });
+  };
 
   const activeTick = ticks.find((t) => t.symbol === selectedSymbol) || ticks[0];
   const livePrice = activeTick?.last ?? chart?.candles[chart.candles.length - 1]?.close ?? 0;
@@ -153,10 +169,31 @@ export function BotControlView({
     }
   };
 
+  const handleSwitchMode = async (mode: ExecutionMode) => {
+    if (mode === mt5.mode) return;
+    setBusy('mode');
+    try {
+      await onChangeMode(mode);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleQuickStrategyChange = async (strategyId: StrategyId) => {
+    setBusy('strategy');
+    try {
+      setStrategyInput(strategyId);
+      await onSaveSettings({ activeStrategy: strategyId });
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const handleQuickSave = async () => {
     setBusy('save');
     try {
       const lot = Math.max(0.001, Math.min(500, Number(lotInput) || riskSettings.fixedLotSize));
+      const riskPct = Math.max(0.01, Math.min(100, Number(riskPctInput) || riskSettings.riskPerTradePct));
       const maxTrades = Math.max(1, Math.min(100, Math.round(Number(maxTradesInput) || riskSettings.maxConcurrentTrades)));
       const maxLoss = Math.max(0, Math.min(10_000_000, Number(maxLossUsd) || 0));
       const maxConsec = Math.max(0, Math.min(100, Math.round(Number(maxConsecLosses) || 0)));
@@ -164,8 +201,9 @@ export function BotControlView({
       const cpTarget = Math.max(0.1, Math.min(1_000_000, Number(collectiveTargetUsd) || 5));
 
       await onSaveSettings({
-        sizingMode: 'fixed',
+        sizingMode: sizingModeInput,
         fixedLotSize: lot,
+        riskPerTradePct: riskPct,
         maxConcurrentTrades: maxTrades,
         activeStrategy: strategyInput,
         lossGuardEnabled,
@@ -181,27 +219,81 @@ export function BotControlView({
     }
   };
 
+  const isMt5Live = mt5.mode === 'mt5_live';
+  const showLossWarningBanner =
+    Boolean(account.circuitBreakerReason) && account.circuitBreakerReason !== dismissedWarning;
+
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
       {/* LEFT PANE: Photo 3 Bot Control Center */}
       <div className="lg:col-span-5 space-y-4">
         <div className="rounded-3xl border border-[#e3dfd7] dark:border-slate-800 bg-white dark:bg-[#0f141f] p-5 shadow-sm space-y-5">
-          {/* Circuit Breaker / Prolonged-Loss Terminated Banner */}
-          {account.circuitBreakerTripped && (
-            <div className="rounded-2xl border border-rose-200 dark:border-rose-900/70 bg-rose-50 dark:bg-rose-950/40 px-4 py-3 flex items-start gap-2.5 text-xs text-rose-800 dark:text-rose-200">
-              <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5 text-rose-600 dark:text-rose-400" />
+          {/* Execution Mode Switcher (MT5 Live Default ↔ Paper Sandbox) */}
+          <div className="flex items-center justify-between gap-2 pb-3 border-b border-[#efece6] dark:border-slate-800">
+            <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+              {isMt5Live ? (
+                mt5.connected ? (
+                  <span className="inline-flex items-center gap-1.5 text-[#15803d] dark:text-emerald-400 font-semibold">
+                    <span className="w-2 h-2 rounded-full bg-[#16a34a]" />
+                    MT5 Live Connected
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1.5 text-amber-700 dark:text-amber-400 font-semibold">
+                    <span className="w-2 h-2 rounded-full bg-amber-500" />
+                    MT5 Live · Awaiting EA
+                  </span>
+                )
+              ) : (
+                <span className="inline-flex items-center gap-1.5 text-slate-600 dark:text-slate-300 font-semibold">
+                  <span className="w-2 h-2 rounded-full bg-sky-500" />
+                  Paper Sandbox Mode
+                </span>
+              )}
+            </div>
+            <div className="inline-flex p-0.5 rounded-lg bg-[#f2f0ec] dark:bg-slate-800 border border-[#e3dfd7] dark:border-slate-700 text-[11px]">
+              <button
+                type="button"
+                disabled={busy === 'mode'}
+                onClick={() => handleSwitchMode('mt5_live')}
+                className={`px-2.5 py-1 rounded-md font-semibold transition-colors whitespace-nowrap ${
+                  isMt5Live
+                    ? 'bg-slate-900 text-white dark:bg-emerald-600'
+                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900'
+                }`}
+              >
+                MT5 Live
+              </button>
+              <button
+                type="button"
+                disabled={busy === 'mode'}
+                onClick={() => handleSwitchMode('paper')}
+                className={`px-2.5 py-1 rounded-md font-semibold transition-colors whitespace-nowrap ${
+                  !isMt5Live
+                    ? 'bg-slate-900 text-white dark:bg-sky-600'
+                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900'
+                }`}
+              >
+                Paper
+              </button>
+            </div>
+          </div>
+
+          {/* Pop-Up Warning Banner Only (Never Terminates Session) */}
+          {showLossWarningBanner && (
+            <div className="rounded-2xl border border-amber-200 dark:border-amber-900/70 bg-amber-50 dark:bg-amber-950/40 px-4 py-3 flex items-start gap-2.5 text-xs text-amber-900 dark:text-amber-200">
+              <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
               <div className="flex-1 min-w-0">
-                <div className="font-semibold">Session Terminated by Loss Guard</div>
+                <div className="font-semibold">Loss Warning (Bot Continues)</div>
                 <p className="mt-0.5 text-[11px] leading-snug opacity-90">
-                  {account.circuitBreakerReason || 'Loss threshold reached to protect your account.'}
+                  {account.circuitBreakerReason}
                 </p>
               </div>
               <button
                 type="button"
-                onClick={handleToggle}
-                className="px-2.5 py-1 rounded-lg bg-rose-600 text-white text-[11px] font-semibold hover:bg-rose-700 shrink-0"
+                onClick={() => setDismissedWarning(account.circuitBreakerReason)}
+                className="px-2 py-1 rounded-lg border border-amber-300 dark:border-amber-700 text-[11px] font-semibold hover:bg-amber-100 dark:hover:bg-amber-900/50 shrink-0"
               >
-                Resume
+                Dismiss
               </button>
             </div>
           )}
@@ -210,7 +302,11 @@ export function BotControlView({
           <div className="flex items-start justify-between gap-3">
             <div>
               <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                Session Net P/L
+                {isMt5Live
+                  ? mt5.accountBalance !== null
+                    ? 'MT5 Live Session P/L'
+                    : 'MT5 Live P/L (Connect EA)'
+                  : 'Paper Session Net P/L'}
               </div>
               <div className="mt-0.5 flex items-baseline gap-2.5 flex-wrap">
                 <span
@@ -353,33 +449,41 @@ export function BotControlView({
             </span>
           </div>
 
-          {/* Active Auto-Selected Strategy Insight */}
+          {/* Active Strategy Selector & Loss Alert Meter */}
           <div className="flex items-start justify-between gap-3 pt-1 text-xs border-t border-[#efece6] dark:border-slate-800">
-            <div className="min-w-0">
-              <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                Strategy Engine
+            <div className="min-w-0 flex-1">
+              <div className="text-[11px] text-slate-500 dark:text-slate-400 mb-1">
+                Trading Strategy
               </div>
-              <div className="font-semibold text-slate-900 dark:text-white mt-0.5 truncate">
+              <select
+                value={riskSettings.activeStrategy}
+                disabled={busy === 'strategy'}
+                onChange={(e) => handleQuickStrategyChange(e.target.value as StrategyId)}
+                aria-label="Select trading strategy"
+                className="w-full max-w-[230px] rounded-lg border border-[#dcd7ce] dark:border-slate-700 bg-[#f9f7f3] dark:bg-slate-900 px-2.5 py-1.5 text-xs font-semibold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-500"
+              >
+                {STRATEGIES.map((st) => (
+                  <option key={st.id} value={st.id}>
+                    {st.shortName}
+                  </option>
+                ))}
+              </select>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 line-clamp-2">
                 {riskSettings.activeStrategy === 'auto_adaptive' && strategyDecision
-                  ? `Auto · ${strategyDecision.strategyLabel}`
-                  : activeStrategyMeta?.shortName || riskSettings.activeStrategy}
-              </div>
-              <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 line-clamp-2">
-                {riskSettings.activeStrategy === 'auto_adaptive' && strategyDecision
-                  ? `${strategyDecision.symbol} (${strategyDecision.regime}): ${strategyDecision.reason}`
+                  ? `${strategyDecision.symbol} (${strategyDecision.regime}): ${strategyDecision.strategyLabel}`
                   : activeStrategyMeta?.idealRegime || 'Active regime filter'}
               </div>
             </div>
             {riskSettings.lossGuardEnabled && (
               <div className="text-right shrink-0">
                 <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                  Loss Guard
+                  Loss Alert
                 </div>
                 <div className="mt-0.5 font-mono font-semibold tabular-nums text-slate-900 dark:text-white">
                   {account.consecutiveLosses}/{riskSettings.maxConsecutiveLosses || '∞'} L
                 </div>
                 <div className="text-[10px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                  Max ${riskSettings.maxDailyLossUsd || '∞'}
+                  Warn ${riskSettings.maxDailyLossUsd || '∞'}
                 </div>
               </div>
             )}
@@ -405,22 +509,22 @@ export function BotControlView({
             </div>
           )}
 
-          {/* Prolonged Loss Guard Meter */}
+          {/* Loss Warning Meter (Pop-up alert only) */}
           {riskSettings.lossGuardEnabled && riskSettings.maxDailyLossUsd > 0 && netPnl < 0 && (
             <div className="space-y-1">
               <div className="flex items-center justify-between text-[11px]">
                 <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-400 font-medium">
                   <AlertTriangle className="w-3 h-3" />
-                  Session Loss Protection
+                  Loss Warning Meter
                 </span>
                 <span className="font-mono tabular-nums text-slate-600 dark:text-slate-300">
-                  {lossLimitPct}% used
+                  {lossLimitPct}% of alert
                 </span>
               </div>
               <div className="h-1.5 rounded-full bg-[#ebe7df] dark:bg-slate-800 overflow-hidden">
                 <div
                   className={`h-full rounded-full transition-all ${
-                    lossLimitPct >= 80 ? 'bg-rose-600' : 'bg-amber-500'
+                    lossLimitPct >= 80 ? 'bg-amber-600' : 'bg-amber-400'
                   }`}
                   style={{ width: `${lossLimitPct}%` }}
                 />
@@ -461,7 +565,7 @@ export function BotControlView({
         <div className="rounded-3xl border border-[#e3dfd7] dark:border-slate-800 bg-white dark:bg-[#0f141f] shadow-sm overflow-hidden">
           <button
             type="button"
-            onClick={() => setConfigOpen((v) => !v)}
+            onClick={toggleConfigPanel}
             className="w-full px-5 py-4 flex items-center justify-between gap-3 text-left hover:bg-[#f9f7f3] dark:hover:bg-slate-800/40 transition-colors"
           >
             <div className="min-w-0">
@@ -472,7 +576,7 @@ export function BotControlView({
                 </span>
               </div>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 truncate">
-                Lot {riskSettings.fixedLotSize.toFixed(2)} · Max {riskSettings.maxConcurrentTrades} · Cycle {riskSettings.collectiveProfitEnabled ? `$${riskSettings.collectiveProfitTargetUsd}` : 'Off'} · Stop {riskSettings.lossGuardEnabled ? `$${riskSettings.maxDailyLossUsd}` : 'Off'}
+                {riskSettings.sizingMode === 'fixed' ? `Lot ${riskSettings.fixedLotSize.toFixed(2)}` : `Risk ${riskSettings.riskPerTradePct}%`} · Max {riskSettings.maxConcurrentTrades} · Cycle {riskSettings.collectiveProfitEnabled ? `$${riskSettings.collectiveProfitTargetUsd}` : 'Off'} · Alert {riskSettings.lossGuardEnabled ? `$${riskSettings.maxDailyLossUsd}` : 'Off'}
               </p>
             </div>
             <div className="flex items-center gap-2 shrink-0">
@@ -489,19 +593,58 @@ export function BotControlView({
 
           {configOpen && (
             <div className="px-5 pb-5 pt-2 border-t border-[#efece6] dark:border-slate-800 space-y-4 text-xs">
+              <div className="flex items-center justify-between gap-2 rounded-xl bg-[#f7f5f1] dark:bg-slate-900/60 border border-[#ebe7df] dark:border-slate-800 p-2">
+                <span className="text-slate-600 dark:text-slate-400 font-medium pl-1">Position Sizing</span>
+                <div className="inline-flex p-0.5 rounded-lg bg-white dark:bg-slate-800 border border-[#dcd7ce] dark:border-slate-700 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setSizingModeInput('fixed')}
+                    className={`px-2.5 py-1 rounded-md font-semibold ${
+                      sizingModeInput === 'fixed' ? 'bg-slate-900 text-white dark:bg-emerald-600' : 'text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    Fixed Lot
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSizingModeInput('dynamic_risk')}
+                    className={`px-2.5 py-1 rounded-md font-semibold ${
+                      sizingModeInput === 'dynamic_risk' ? 'bg-slate-900 text-white dark:bg-emerald-600' : 'text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    Risk %
+                  </button>
+                </div>
+              </div>
+
               <div className="grid grid-cols-2 gap-3">
-                <label className="block">
-                  <span className="text-slate-600 dark:text-slate-400 block mb-1">Lot Size</span>
-                  <input
-                    type="number"
-                    min="0.001"
-                    max="500"
-                    step="0.01"
-                    value={lotInput}
-                    onChange={(e) => setLotInput(e.target.value)}
-                    className="w-full rounded-xl border border-[#dcd7ce] dark:border-slate-700 bg-[#f9f7f3] dark:bg-slate-900 px-3 py-2 font-mono tabular-nums text-slate-900 dark:text-white"
-                  />
-                </label>
+                {sizingModeInput === 'fixed' ? (
+                  <label className="block">
+                    <span className="text-slate-600 dark:text-slate-400 block mb-1">Lot Size</span>
+                    <input
+                      type="number"
+                      min="0.001"
+                      max="500"
+                      step="any"
+                      value={lotInput}
+                      onChange={(e) => setLotInput(e.target.value)}
+                      className="w-full rounded-xl border border-[#dcd7ce] dark:border-slate-700 bg-[#f9f7f3] dark:bg-slate-900 px-3 py-2 font-mono tabular-nums text-slate-900 dark:text-white"
+                    />
+                  </label>
+                ) : (
+                  <label className="block">
+                    <span className="text-slate-600 dark:text-slate-400 block mb-1">Risk Per Trade (%)</span>
+                    <input
+                      type="number"
+                      min="0.01"
+                      max="100"
+                      step="any"
+                      value={riskPctInput}
+                      onChange={(e) => setRiskPctInput(e.target.value)}
+                      className="w-full rounded-xl border border-[#dcd7ce] dark:border-slate-700 bg-[#f9f7f3] dark:bg-slate-900 px-3 py-2 font-mono tabular-nums text-slate-900 dark:text-white"
+                    />
+                  </label>
+                )}
                 <label className="block">
                   <span className="text-slate-600 dark:text-slate-400 block mb-1">Max Open Trades</span>
                   <input
@@ -531,34 +674,34 @@ export function BotControlView({
                 </select>
               </label>
 
-              <div className="rounded-xl bg-[#f7f5f1] dark:bg-slate-900/60 border border-[#ebe7df] dark:border-slate-800 p-3 space-y-3">
+              <div className="rounded-xl bg-[#fffbf2] dark:bg-amber-950/25 border border-amber-200 dark:border-amber-900/50 p-3 space-y-3">
                 <label className="flex items-center justify-between gap-2 cursor-pointer">
-                  <span className="font-semibold text-slate-800 dark:text-slate-200">
-                    Auto-Terminate on Prolonged Losses
+                  <span className="font-semibold text-amber-900 dark:text-amber-200">
+                    Loss Warning Pop-Up Alert (No Auto-Stop)
                   </span>
                   <input
                     type="checkbox"
                     checked={lossGuardEnabled}
                     onChange={(e) => setLossGuardEnabled(e.target.checked)}
-                    className="w-4 h-4 accent-[#dc2626]"
+                    className="w-4 h-4 accent-amber-600"
                   />
                 </label>
 
                 {lossGuardEnabled && (
                   <div className="grid grid-cols-3 gap-2">
                     <label className="block">
-                      <span className="text-[11px] text-slate-500 dark:text-slate-400 block mb-1">Max Loss ($)</span>
+                      <span className="text-[11px] text-slate-500 dark:text-slate-400 block mb-1">Warn Loss ($)</span>
                       <input
                         type="number"
                         min="0"
-                        step="10"
+                        step="any"
                         value={maxLossUsd}
                         onChange={(e) => setMaxLossUsd(e.target.value)}
                         className="w-full rounded-lg border border-[#dcd7ce] dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 font-mono tabular-nums text-slate-900 dark:text-white"
                       />
                     </label>
                     <label className="block">
-                      <span className="text-[11px] text-slate-500 dark:text-slate-400 block mb-1">Max Loss Streak</span>
+                      <span className="text-[11px] text-slate-500 dark:text-slate-400 block mb-1">Loss Streak</span>
                       <input
                         type="number"
                         min="0"
@@ -573,7 +716,7 @@ export function BotControlView({
                       <input
                         type="number"
                         min="0.1"
-                        step="1"
+                        step="any"
                         value={quickProfitUsd}
                         onChange={(e) => setQuickProfitUsd(e.target.value)}
                         className="w-full rounded-lg border border-[#dcd7ce] dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 font-mono tabular-nums text-slate-900 dark:text-white"

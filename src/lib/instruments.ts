@@ -379,7 +379,7 @@ export const DEFAULT_RISK_SETTINGS: RiskSettings = {
   maxDailyLossUsd: 250,
   maxConsecutiveLosses: 3,
   maxDrawdownPct: 5,
-  autoFlattenOnLossLimit: true,
+  autoFlattenOnLossLimit: false,
   dailyProfitTargetUsd: 1500,
   maxSpreadMultiplier: 1.8,
   minConfidence: 68,

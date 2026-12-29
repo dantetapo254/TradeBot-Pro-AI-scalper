@@ -119,7 +119,7 @@ export class ScalpingEngine {
   private closedTrades: ClosedTrade[] = [];
   private signals: BreakoutSignal[] = [];
   private equityCurve: EquityPoint[] = [];
-  private executionMode: ExecutionMode = 'paper';
+  private executionMode: ExecutionMode = 'mt5_live';
   private botRunning = false;
   private botPaused = false;
   private sessionStartedAt = Date.now();
@@ -128,6 +128,8 @@ export class ScalpingEngine {
   private lastActionText: string | null = 'Bot idle — press Start Bot to trade';
   private lastActionLatencyMs: number | null = null;
   private lastCollectiveCycleAt = 0;
+  private lastLossWarningAt = 0;
+  private mt5SessionStartBalance: number | null = null;
   private activeStrategyDecision: StrategyDecision | null = null;
   private circuitBreakerTripped = false;
   private circuitBreakerReason: string | null = null;
@@ -894,12 +896,23 @@ export class ScalpingEngine {
 
   private evaluateLossGuard(): void {
     const rs = this.riskSettings;
-    if (!rs.lossGuardEnabled) return;
+    if (!rs.lossGuardEnabled) {
+      this.circuitBreakerReason = null;
+      return;
+    }
 
-    const netToday = Math.round((this.computeRealizedToday() + this.computeUnrealizedPnl()) * 100) / 100;
-    const equity = this.computeEquity();
+    const netToday =
+      this.executionMode === 'mt5_live' && this.mt5AccountBalance !== null && this.mt5AccountEquity !== null
+        ? Math.round((this.mt5AccountEquity - (this.mt5SessionStartBalance ?? this.mt5AccountBalance)) * 100) / 100
+        : Math.round((this.computeRealizedToday() + this.computeUnrealizedPnl()) * 100) / 100;
+    const equity =
+      this.executionMode === 'mt5_live' && this.mt5AccountEquity !== null
+        ? this.mt5AccountEquity
+        : this.computeEquity();
     const peak = Math.max(
-      this.startingBalance,
+      this.executionMode === 'mt5_live' && this.mt5SessionStartBalance !== null
+        ? this.mt5SessionStartBalance
+        : this.startingBalance,
       ...this.equityCurve.map((pt) => pt.equity)
     );
     const drawdownUsd = Math.max(0, peak - equity);
@@ -908,31 +921,32 @@ export class ScalpingEngine {
     let reason: string | null = null;
 
     if (rs.maxConsecutiveLosses > 0 && this.consecutiveLosses >= rs.maxConsecutiveLosses) {
-      reason = `Session terminated: ${this.consecutiveLosses} consecutive losses reached your limit (${rs.maxConsecutiveLosses}).`;
+      reason = `Warning: ${this.consecutiveLosses} consecutive losses reached your alert threshold (${rs.maxConsecutiveLosses}).`;
     } else if (rs.maxDailyLossUsd > 0 && netToday <= -Math.abs(rs.maxDailyLossUsd)) {
-      reason = `Session terminated: Net loss $${Math.abs(netToday).toFixed(2)} reached your max session loss limit ($${rs.maxDailyLossUsd.toFixed(2)}).`;
+      reason = `Warning: Net loss $${Math.abs(netToday).toFixed(2)} reached your loss alert ($${rs.maxDailyLossUsd.toFixed(2)}).`;
     } else if (rs.maxDrawdownPct > 0 && drawdownPct >= rs.maxDrawdownPct && netToday < 0) {
-      reason = `Session terminated: Drawdown ${drawdownPct.toFixed(1)}% hit your limit (${rs.maxDrawdownPct.toFixed(1)}%).`;
+      reason = `Warning: Drawdown ${drawdownPct.toFixed(1)}% hit your alert threshold (${rs.maxDrawdownPct.toFixed(1)}%).`;
     }
 
-    if (!reason) return;
+    if (!reason) {
+      this.circuitBreakerReason = null;
+      return;
+    }
 
-    this.circuitBreakerTripped = true;
+    // Pop-up warning only — never terminate the session or auto-close trades
+    this.circuitBreakerTripped = false;
     this.circuitBreakerReason = reason;
-    this.botRunning = false;
-    this.botPaused = false;
-    if (rs.autoFlattenOnLossLimit && this.positions.length > 0) {
-      this.flattenAll('CIRCUIT_BREAKER');
+    const now = Date.now();
+    if (now - this.lastLossWarningAt >= 45_000) {
+      this.lastLossWarningAt = now;
+      this.emit('alert', {
+        id: `LW-${now}`,
+        severity: 'error',
+        title: 'Loss Warning',
+        message: reason,
+        timestamp: now,
+      });
     }
-    this.lastActionText = reason;
-    this.emit('alert', {
-      id: `CB-${Date.now()}`,
-      severity: 'error',
-      title: 'Loss Guard Triggered',
-      message: reason,
-      timestamp: Date.now(),
-    });
-    this.persistState();
   }
 
   private scanBreakoutsAndAutoExecute(now: number): void {
@@ -1645,6 +1659,8 @@ export class ScalpingEngine {
     this.consecutiveLosses = 0;
     this.maxConsecutiveLossesHit = 0;
     this.lastCollectiveCycleAt = 0;
+    this.lastLossWarningAt = 0;
+    this.mt5SessionStartBalance = this.mt5AccountBalance;
     this.botPaused = false;
     this.sessionStartedAt = Date.now();
     this.circuitBreakerTripped = false;
@@ -2296,7 +2312,27 @@ export class ScalpingEngine {
         ? Math.round((this.latencies.reduce((a, b) => a + b, 0) / this.latencies.length) * 10) / 10
         : 6.2;
 
-    const equity = Math.round((this.balance + unrealized) * 100) / 100;
+    const isLiveMt5 = this.executionMode === 'mt5_live' && this.mt5AccountBalance !== null;
+    if (isLiveMt5 && this.mt5SessionStartBalance === null && this.mt5AccountBalance !== null) {
+      this.mt5SessionStartBalance = this.mt5AccountBalance;
+    }
+
+    const displayBalance = isLiveMt5 && this.mt5AccountBalance !== null ? this.mt5AccountBalance : this.balance;
+    const equity = isLiveMt5
+      ? this.mt5AccountEquity !== null
+        ? this.mt5AccountEquity
+        : Math.round((displayBalance + unrealized) * 100) / 100
+      : Math.round((this.balance + unrealized) * 100) / 100;
+    const displayUnrealized = isLiveMt5 && this.mt5AccountEquity !== null
+      ? Math.round((equity - displayBalance) * 100) / 100
+      : unrealized;
+    const displayStartBalance = isLiveMt5 && this.mt5SessionStartBalance !== null
+      ? this.mt5SessionStartBalance
+      : this.startingBalance;
+    const displayNetToday = isLiveMt5
+      ? Math.round((equity - displayStartBalance) * 100) / 100
+      : netToday;
+
     // Approximate MT5 used margin (leverage ~1:500 across CFD/Forex/Gold notional exposure)
     const marginUsed = Math.round(
       this.positions.reduce((sum, p) => {
@@ -2311,19 +2347,21 @@ export class ScalpingEngine {
       marginUsed > 0 ? Math.round((equity / marginUsed) * 10000) / 100 : 0;
 
     return {
-      startingBalance: this.startingBalance,
-      balance: this.balance,
+      startingBalance: displayStartBalance,
+      balance: displayBalance,
       equity,
-      realizedPnlToday: realized,
-      unrealizedPnl: unrealized,
-      netPnlToday: netToday,
+      realizedPnlToday: isLiveMt5
+        ? Math.round((displayBalance - displayStartBalance) * 100) / 100
+        : realized,
+      unrealizedPnl: displayUnrealized,
+      netPnlToday: displayNetToday,
       dailyLossUsedPct:
-        netToday < 0 && this.riskSettings.maxDailyLossUsd > 0
-          ? Math.min(100, Math.round((Math.abs(netToday) / this.riskSettings.maxDailyLossUsd) * 100))
+        displayNetToday < 0 && this.riskSettings.maxDailyLossUsd > 0
+          ? Math.min(100, Math.round((Math.abs(displayNetToday) / this.riskSettings.maxDailyLossUsd) * 100))
           : 0,
       dailyTargetReachedPct:
-        netToday > 0 && this.riskSettings.dailyProfitTargetUsd > 0
-          ? Math.min(100, Math.round((netToday / this.riskSettings.dailyProfitTargetUsd) * 100))
+        displayNetToday > 0 && this.riskSettings.dailyProfitTargetUsd > 0
+          ? Math.min(100, Math.round((displayNetToday / this.riskSettings.dailyProfitTargetUsd) * 100))
           : 0,
       winRate: this.closedTrades.length > 0 ? Math.round((winsArr.length / this.closedTrades.length) * 1000) / 10 : 0,
       profitFactor: grossLoss > 0 ? Math.round((grossWin / grossLoss) * 100) / 100 : grossWin > 0 ? 3.5 : 0,

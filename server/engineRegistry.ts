@@ -211,7 +211,7 @@ export class EngineRegistry {
       tokenLength: ws?.mt5TokenLen || 0,
       tokenAvailable: false,
       rotationGraceUntil: ws?.previousTokenGraceUntil ?? null,
-      mode: ws?.executionMode || 'paper',
+      mode: ws?.executionMode || 'mt5_live',
       accountLogin: null,
       brokerServer: null,
       lastHeartbeatAt: null,
