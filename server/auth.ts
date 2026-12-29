@@ -58,6 +58,7 @@ interface PersistedAuthStore {
   admin: StoredAdmin | null;
   users: StoredUser[];
   secretKeys: StoredSecretKey[];
+  sessions?: ActiveSession[];
 }
 
 export interface ActiveSession {
@@ -160,10 +161,32 @@ export class AuthManager {
         admin: parsed.admin ?? null,
         users: Array.isArray(parsed.users) ? parsed.users : [],
         secretKeys: Array.isArray(parsed.secretKeys) ? parsed.secretKeys : [],
+        sessions: [],
       };
+      const now = Date.now();
+      if (Array.isArray(parsed.sessions)) {
+        for (const s of parsed.sessions) {
+          if (
+            s &&
+            typeof s.tokenHashHex === 'string' &&
+            s.tokenHashHex.length === 64 &&
+            typeof s.userId === 'string' &&
+            typeof s.expiresAt === 'number' &&
+            s.expiresAt > now
+          ) {
+            this.sessions.set(s.tokenHashHex, s);
+          }
+        }
+      }
+      this.store.sessions = Array.from(this.sessions.values());
     } catch {
       // Fall back to clean store if unreadable
     }
+  }
+
+  private persistSessions(): void {
+    this.store.sessions = Array.from(this.sessions.values());
+    this.saveStore();
   }
 
   private saveStore(): void {
@@ -183,11 +206,18 @@ export class AuthManager {
 
   private cleanupExpired(): void {
     const now = Date.now();
+    let sessionsChanged = false;
     for (const [k, v] of this.sessions.entries()) {
-      if (v.expiresAt <= now) this.sessions.delete(k);
+      if (v.expiresAt <= now) {
+        this.sessions.delete(k);
+        sessionsChanged = true;
+      }
     }
     for (const [k, v] of this.challenges.entries()) {
       if (v.expiresAt <= now) this.challenges.delete(k);
+    }
+    if (sessionsChanged) {
+      this.persistSessions();
     }
   }
 
@@ -214,6 +244,7 @@ export class AuthManager {
       expiresAt,
     };
     this.sessions.set(tokenHashHex, session);
+    this.persistSessions();
     return {
       sessionToken,
       expiresAt,
@@ -285,12 +316,21 @@ export class AuthManager {
   public revokeSession(rawToken: string | undefined): void {
     if (!rawToken) return;
     const hash = sha256Hex(rawToken.trim());
-    this.sessions.delete(hash);
+    if (this.sessions.delete(hash)) {
+      this.persistSessions();
+    }
   }
 
   public revokeUserSessions(userId: string): void {
+    let changed = false;
     for (const [k, s] of this.sessions.entries()) {
-      if (s.userId === userId) this.sessions.delete(k);
+      if (s.userId === userId) {
+        this.sessions.delete(k);
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.persistSessions();
     }
   }
 

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Check,
   ChevronLeft,
   ChevronRight,
@@ -9,6 +10,7 @@ import {
   KeyRound,
   RefreshCw,
   Search,
+  Send,
   ShieldCheck,
   X,
 } from 'lucide-react';
@@ -16,6 +18,7 @@ import {
   BROKER_CATEGORIES,
   BROKER_MAP,
   MT5_BROKERS,
+  getBrokerServers,
   type BrokerCategory,
   type BrokerProfile,
 } from '../lib/brokers';
@@ -29,11 +32,20 @@ interface Mt5BridgeViewProps {
   onChangeMode: (mode: ExecutionMode) => Promise<void>;
   apiFetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
   userName: string;
+  isAdmin: boolean;
+  onOpenAdminPanel?: () => void;
 }
 
 const BROKERS_PER_PAGE = 9;
 
-export function Mt5BridgeView({ snapshot, onChangeMode, apiFetch, userName }: Mt5BridgeViewProps) {
+export function Mt5BridgeView({
+  snapshot,
+  onChangeMode,
+  apiFetch,
+  userName,
+  isAdmin,
+  onOpenAdminPanel,
+}: Mt5BridgeViewProps) {
   const [token, setToken] = useState<string>('');
   const [tokenMeta, setTokenMeta] = useState<{
     tokenLength: number;
@@ -66,12 +78,29 @@ export function Mt5BridgeView({ snapshot, onChangeMode, apiFetch, userName }: Mt
   const [brokerServerInput, setBrokerServerInput] = useState(
     snapshot.mt5.expectedBrokerServer || snapshot.mt5.brokerServer || snapshot.mt5.selectedBrokerServer || ''
   );
+  const [useCustomServer, setUseCustomServer] = useState(false);
   const [savingAccount, setSavingAccount] = useState(false);
   const [accountNote, setAccountNote] = useState<{ text: string; tone: 'ok' | 'err' } | null>(null);
+
+  // User-to-Admin bridge setup request state
+  const [setupNoteInput, setSetupNoteInput] = useState('');
+  const [sendingSetup, setSendingSetup] = useState(false);
+  const [setupBanner, setSetupBanner] = useState<{ text: string; tone: 'ok' | 'err' } | null>(null);
 
   const { mt5 } = snapshot;
   const endpointUrl = typeof window !== 'undefined' ? window.location.origin : '';
   const selectedProfile = BROKER_MAP[mt5.selectedBrokerId];
+  const availableServers = useMemo(() => getBrokerServers(mt5.selectedBrokerId), [mt5.selectedBrokerId]);
+
+  useEffect(() => {
+    if (availableServers.length === 0) {
+      setUseCustomServer(true);
+    } else if (brokerServerInput && !availableServers.includes(brokerServerInput)) {
+      setUseCustomServer(true);
+    } else {
+      setUseCustomServer(false);
+    }
+  }, [availableServers, brokerServerInput]);
 
   const mql5Source = useMemo(
     () =>
@@ -84,6 +113,7 @@ export function Mt5BridgeView({ snapshot, onChangeMode, apiFetch, userName }: Mt
   );
 
   useEffect(() => {
+    if (!isAdmin) return;
     apiFetch('/api/mt5/token')
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
@@ -99,7 +129,7 @@ export function Mt5BridgeView({ snapshot, onChangeMode, apiFetch, userName }: Mt
         }
       })
       .catch(() => {});
-  }, [apiFetch]);
+  }, [apiFetch, isAdmin]);
 
   useEffect(() => {
     setCustomSuffix(mt5.symbolSuffix || '');
@@ -311,6 +341,57 @@ export function Mt5BridgeView({ snapshot, onChangeMode, apiFetch, userName }: Mt
     }
   };
 
+  const handleSendSetupToAdmin = async () => {
+    setSendingSetup(true);
+    setSetupBanner(null);
+    try {
+      // Persist latest broker server/suffix/login first so admin receives up-to-date details
+      if (brokerServerInput.trim() || accountLoginInput.trim()) {
+        await apiFetch('/api/mt5/broker', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            brokerId: mt5.selectedBrokerId || 'custom_mt5',
+            customName: (mt5.selectedBrokerId || 'custom_mt5') === 'custom_mt5' ? customName || undefined : undefined,
+            customServer: brokerServerInput.trim() || customServer || mt5.selectedBrokerServer,
+            symbolSuffix: customSuffix,
+          }),
+        });
+        await apiFetch('/api/mt5/account', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            login: accountLoginInput.trim(),
+            server: brokerServerInput.trim(),
+          }),
+        });
+      }
+
+      const res = await apiFetch('/api/mt5/request-setup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ note: setupNoteInput.trim() || undefined }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setSetupBanner({ text: data.error || 'Could not send request to admin.', tone: 'err' });
+        return;
+      }
+      setSetupNoteInput('');
+      setSetupBanner({
+        text: 'Your broker, server, and MT5 login details were sent to the Admin Panel for bridge configuration.',
+        tone: 'ok',
+      });
+    } catch {
+      setSetupBanner({ text: 'Network error while sending bridge request.', tone: 'err' });
+    } finally {
+      setSendingSetup(false);
+    }
+  };
+
+  const isLegacyEa = mt5.connected && mt5.eaVersion !== '2.50';
+  const missingQuoteSync = mt5.connected && (mt5.quotesSyncedCount ?? 0) === 0;
+
   return (
     <div className="space-y-5">
       {/* Header & Mode Switch (available to every user in their private workspace) */}
@@ -320,7 +401,10 @@ export function Mt5BridgeView({ snapshot, onChangeMode, apiFetch, userName }: Mt
             MetaTrader 5 (MT5) Bridge
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Private to <strong className="font-semibold text-slate-700 dark:text-slate-200">{userName}</strong> — enter your own broker, account login, and bridge token. Other users cannot see your details.
+            Private to <strong className="font-semibold text-slate-700 dark:text-slate-200">{userName}</strong> — choose your broker, server, and MT5 login ID.{' '}
+            {isAdmin
+              ? 'Manage bridge credentials for yourself and users below or in the Admin Panel.'
+              : 'Send your details to the Admin to configure your live bridge credentials securely.'}
           </p>
         </div>
 
@@ -400,6 +484,25 @@ export function Mt5BridgeView({ snapshot, onChangeMode, apiFetch, userName }: Mt
         )}
       </div>
 
+      {/* EA v2.50 / Live Broker Quote Sync Warning Banner */}
+      {(isLegacyEa || missingQuoteSync) && (
+        <div className="rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/35 p-4 flex items-start gap-3">
+          <AlertTriangle className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+          <div className="space-y-1 text-xs text-amber-900 dark:text-amber-200">
+            <p className="font-semibold">
+              {isLegacyEa
+                ? `Connected MT5 EA is outdated (${mt5.eaVersion ? `v${mt5.eaVersion}` : 'legacy pre-v2.50'})`
+                : 'Live broker quotes are not synced yet'}
+            </p>
+            <p className="text-amber-800 dark:text-amber-300 leading-relaxed">
+              {isLegacyEa
+                ? 'Older EA builds caused "invalid stops" and "invalid order" rejections because real market prices, digits, and stops levels were not synced. Ask your Admin to compile and attach VortexDesk_Bridge.mq5 v2.50 in MetaEditor 5 (F7).'
+                : 'Your EA connected without sending live Market Watch quotes yet. Keep your target symbols visible in Market Watch and make sure VortexDesk_Bridge.mq5 v2.50 is attached.'}
+            </p>
+          </div>
+        </div>
+      )}
+
       {/* Private MT5 Account Access (editable by every signed-in user) */}
       <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f141f] p-5 space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-3">
@@ -445,14 +548,46 @@ export function Mt5BridgeView({ snapshot, onChangeMode, apiFetch, userName }: Mt
           </label>
 
           <label className="md:col-span-4 block">
-            <span className="text-slate-500 dark:text-slate-400 block mb-1">Broker Server</span>
-            <input
-              type="text"
-              placeholder="Enter your broker server"
-              value={brokerServerInput}
-              onChange={(e) => setBrokerServerInput(e.target.value)}
-              className="w-full rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-sky-500"
-            />
+            <span className="text-slate-500 dark:text-slate-400 flex items-center justify-between mb-1">
+              <span>Broker Server</span>
+              {availableServers.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setUseCustomServer((v) => !v)}
+                  className="text-[10px] font-medium text-sky-600 dark:text-sky-400 hover:underline"
+                >
+                  {useCustomServer ? 'Pick from list' : 'Custom server'}
+                </button>
+              )}
+            </span>
+            {availableServers.length > 0 && !useCustomServer ? (
+              <select
+                value={availableServers.includes(brokerServerInput) ? brokerServerInput : availableServers[0]}
+                onChange={(e) => {
+                  if (e.target.value === '__custom__') {
+                    setUseCustomServer(true);
+                  } else {
+                    setBrokerServerInput(e.target.value);
+                  }
+                }}
+                className="w-full rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-sky-500"
+              >
+                {availableServers.map((srv) => (
+                  <option key={srv} value={srv}>
+                    {srv}
+                  </option>
+                ))}
+                <option value="__custom__">Other / Custom server...</option>
+              </select>
+            ) : (
+              <input
+                type="text"
+                placeholder="Enter your broker server"
+                value={brokerServerInput}
+                onChange={(e) => setBrokerServerInput(e.target.value)}
+                className="w-full rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-sky-500"
+              />
+            )}
           </label>
 
           <label className="md:col-span-2 block">
@@ -532,19 +667,129 @@ export function Mt5BridgeView({ snapshot, onChangeMode, apiFetch, userName }: Mt
         )}
       </div>
 
-      {/* Personal Bridge Credentials & EA Download */}
+      {/* User Setup Request Card (non-admin) OR Admin Bridge Credentials & EA Download */}
+      {!isAdmin ? (
+        <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f141f] p-5 space-y-4">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-white flex items-center gap-2">
+                <Send className="w-4 h-4 text-sky-600 dark:text-sky-400" />
+                Send Bridge Credentials to Admin for Configuration
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 max-w-2xl">
+                For security, bridge tokens and Expert Advisor files are configured by your administrator. Select your broker, server, and MT5 login ID above, then send your setup request to the Admin Panel.
+              </p>
+            </div>
+            <span
+              className={`rounded-md border px-2.5 py-1 text-[11px] font-semibold whitespace-nowrap ${
+                mt5.setupStatus === 'configured'
+                  ? 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300'
+                  : mt5.setupStatus === 'pending'
+                    ? 'border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/30 text-amber-700 dark:text-amber-300'
+                    : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              {mt5.setupStatus === 'configured'
+                ? 'Configured by Admin'
+                : mt5.setupStatus === 'pending'
+                  ? 'Pending Admin Setup'
+                  : 'Not Sent Yet'}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs rounded-md border border-slate-100 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/50 p-3">
+            <div>
+              <div className="text-[10px] uppercase tracking-wide text-slate-400">Broker</div>
+              <div className="font-semibold text-slate-900 dark:text-white truncate">{mt5.selectedBrokerName}</div>
+            </div>
+            <div>
+              <div className="text-[10px] uppercase tracking-wide text-slate-400">Server</div>
+              <div className="font-mono text-slate-800 dark:text-slate-200 truncate">
+                {brokerServerInput || mt5.selectedBrokerServer || 'Not set'}
+              </div>
+            </div>
+            <div>
+              <div className="text-[10px] uppercase tracking-wide text-slate-400">MT5 Login</div>
+              <div className="font-mono text-slate-800 dark:text-slate-200 truncate">
+                {accountLoginInput || mt5.expectedAccountLogin || 'Not set'}
+              </div>
+            </div>
+            <div>
+              <div className="text-[10px] uppercase tracking-wide text-slate-400">Synced Quotes</div>
+              <div className="font-mono text-slate-800 dark:text-slate-200">
+                {mt5.connected ? `${mt5.quotesSyncedCount ?? 0} symbols` : 'Offline'}
+              </div>
+            </div>
+          </div>
+
+          {mt5.adminSetupNote && (
+            <div className="rounded border border-sky-200 dark:border-sky-900/60 bg-sky-50 dark:bg-sky-950/30 px-3 py-2 text-xs text-sky-900 dark:text-sky-200">
+              <strong className="font-semibold">Admin note:</strong> {mt5.adminSetupNote}
+            </div>
+          )}
+
+          <div className="flex flex-col sm:flex-row gap-2.5 items-stretch sm:items-end text-xs">
+            <label className="flex-1 block">
+              <span className="text-slate-500 dark:text-slate-400 block mb-1">Optional note for Admin (e.g. account type, VPS preference)</span>
+              <input
+                type="text"
+                placeholder="Example: Standard Live account, attach to EURUSD & XAUUSD"
+                value={setupNoteInput}
+                onChange={(e) => setSetupNoteInput(e.target.value)}
+                className="w-full rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-sky-500"
+              />
+            </label>
+            <button
+              type="button"
+              onClick={handleSendSetupToAdmin}
+              disabled={sendingSetup}
+              className="inline-flex items-center justify-center gap-1.5 rounded-md bg-slate-900 dark:bg-sky-600 hover:bg-slate-800 dark:hover:bg-sky-500 disabled:opacity-50 text-white px-4 py-2 text-xs font-semibold whitespace-nowrap cursor-pointer"
+            >
+              <Send className="w-3.5 h-3.5" />
+              {sendingSetup
+                ? 'Sending...'
+                : mt5.setupStatus === 'pending'
+                  ? 'Resend Updated Details'
+                  : 'Send to Admin for Configuration'}
+            </button>
+          </div>
+
+          {setupBanner && (
+            <div
+              className={`rounded border px-3 py-2 text-xs ${
+                setupBanner.tone === 'ok'
+                  ? 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300'
+                  : 'border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/30 text-rose-700 dark:text-rose-300'
+              }`}
+            >
+              {setupBanner.text}
+            </div>
+          )}
+        </div>
+      ) : (
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
         <div className="lg:col-span-7 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f141f] p-5 space-y-4">
           <div className="flex items-start justify-between gap-3">
             <div>
               <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
-                Your Private Bridge Credentials
+                Admin Bridge Credentials (Your Workspace)
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                Unique to your login. Your MT5 EA authenticates exclusively with your personal <span className="font-mono">X-MT5-Token</span>.
+                Only administrators can view or edit raw <span className="font-mono">X-MT5-Token</span> values. Use the Admin Panel to configure requests submitted by traders.
               </p>
             </div>
-            <ShieldCheck className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+            <div className="flex items-center gap-2 shrink-0">
+              {onOpenAdminPanel && (
+                <button
+                  type="button"
+                  onClick={onOpenAdminPanel}
+                  className="rounded border border-sky-300 dark:border-sky-800 bg-sky-50 dark:bg-sky-950/40 px-2.5 py-1 text-[11px] font-semibold text-sky-700 dark:text-sky-300 hover:bg-sky-100 dark:hover:bg-sky-900/50 whitespace-nowrap"
+                >
+                  User Requests
+                </button>
+              )}
+              <ShieldCheck className="w-5 h-5 text-emerald-600 dark:text-emerald-400" />
+            </div>
           </div>
 
           <div className="space-y-3 text-xs">
@@ -729,26 +974,26 @@ export function Mt5BridgeView({ snapshot, onChangeMode, apiFetch, userName }: Mt
           <h3 className="text-sm font-semibold text-slate-900 dark:text-white">Quick Connection Checklist</h3>
           <ol className="space-y-2.5 text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
             <li>
-              <strong className="font-semibold text-slate-900 dark:text-white">1. Compile EA v2.40:</strong> Save{' '}
-              <span className="font-mono">VortexDesk_Bridge.mq5</span> v2.40 in <span className="font-mono">MQL5/Experts/</span> and press <strong>F7</strong>. Uses live ticks, directional rounding, filling fallback, and multi-stage stop widening so orders pass broker stop rules.
+              <strong className="font-semibold text-slate-900 dark:text-white">1. Compile EA v2.50:</strong> Save{' '}
+              <span className="font-mono">VortexDesk_Bridge.mq5</span> v2.50 in <span className="font-mono">MQL5/Experts/</span> and press <strong>F7</strong>. Syncs real broker quotes, digits, stops/freeze levels, and volume rules on every heartbeat so orders pass broker stop validation.
             </li>
             <li>
               <strong className="font-semibold text-slate-900 dark:text-white">2. Allow App URL:</strong> In MT5{' '}
               <em>Tools → Options → Expert Advisors</em>, whitelist your app URL (no trailing slash).
             </li>
             <li>
-              <strong className="font-semibold text-slate-900 dark:text-white">3. Paste Your Own Token:</strong> Attach the EA with your personal{' '}
-              <span className="font-mono">X-MT5-Token</span>, enable <strong>Algo Trading</strong>, and switch to{' '}
+              <strong className="font-semibold text-slate-900 dark:text-white">3. Attach &amp; Sync:</strong> Paste the user's unique{' '}
+              <span className="font-mono">X-MT5-Token</span> into <span className="font-mono">InpBridgeToken</span>, enable <strong>Algo Trading</strong>, and switch to{' '}
               <strong>MT5 Live Only</strong>.
             </li>
           </ol>
 
           <div className="pt-3 border-t border-slate-100 dark:border-slate-800 text-[11px] text-slate-500 dark:text-slate-400 flex items-center justify-between gap-2">
             <span>
-              Rejected auth hits: <strong className="font-mono">{mt5.rejectedAttempts}</strong>
-              {mt5.lastRejectedAt ? ` (${formatAgo(mt5.lastRejectedAt)})` : ''}
+              EA: <strong className="font-mono">{mt5.connected ? `v${mt5.eaVersion || 'legacy'}` : 'Offline'}</strong>
+              {' · '}Quotes: <strong className="font-mono">{mt5.quotesSyncedCount ?? 0}</strong>
             </span>
-            <span className="font-mono">Private Workspace</span>
+            <span className="font-mono">Rejected auth: {mt5.rejectedAttempts}</span>
           </div>
 
           {mt5.lastRejectedReason && (
@@ -764,6 +1009,7 @@ export function Mt5BridgeView({ snapshot, onChangeMode, apiFetch, userName }: Mt
           )}
         </div>
       </div>
+      )}
 
       {/* Live EA Order Queue Table (scoped strictly to this user) */}
       <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f141f] overflow-hidden">
@@ -902,6 +1148,10 @@ export function Mt5BridgeView({ snapshot, onChangeMode, apiFetch, userName }: Mt
                       <div className="text-[10px] font-mono text-slate-500 dark:text-slate-400 truncate">
                         {broker.sampleServer}
                         {broker.symbolSuffix ? ` (${broker.symbolSuffix})` : ''}
+                        {(() => {
+                          const cnt = getBrokerServers(broker.id).length;
+                          return cnt > 1 ? ` · ${cnt} servers` : '';
+                        })()}
                       </div>
                     </div>
                   </button>

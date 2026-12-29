@@ -114,7 +114,7 @@ export class EngineRegistry {
    * Lists all known persisted userIds so MT5 EA requests can route to a user's
    * workspace even right after a server restart before they open the web UI.
    */
-  private listPersistedUserIds(): string[] {
+  public listPersistedUserIds(): string[] {
     try {
       if (!fs.existsSync(WORKSPACES_DIR)) return [];
       return fs
@@ -125,6 +125,99 @@ export class EngineRegistry {
     } catch {
       return [];
     }
+  }
+
+  public getAllKnownUserIds(): string[] {
+    const ids = new Set<string>(this.engines.keys());
+    for (const id of this.listPersistedUserIds()) {
+      ids.add(id);
+    }
+    return Array.from(ids);
+  }
+
+  public getBridgeSummaryForUser(userId: string): {
+    userId: string;
+    selectedBrokerId: string;
+    selectedBrokerName: string;
+    selectedBrokerServer: string;
+    expectedAccountLogin: string | null;
+    expectedBrokerServer: string | null;
+    symbolSuffix: string;
+    connected: boolean;
+    eaVersion: string | null;
+    quotesSyncedCount: number;
+    setupStatus: 'none' | 'pending' | 'configured';
+    setupRequestedAt: number | null;
+    adminSetupNote: string | null;
+    tokenSource: 'env' | 'generated' | 'rotated' | 'custom';
+    tokenLength: number;
+    tokenAvailable: boolean;
+    rotationGraceUntil: number | null;
+    mode: 'paper' | 'mt5_live';
+    accountLogin: string | null;
+    brokerServer: string | null;
+    lastHeartbeatAt: number | null;
+    pingMs: number | null;
+    rejectedCount: number;
+  } {
+    const safeId = sanitizeUserId(userId);
+    const active = this.engines.get(safeId);
+    if (active) {
+      const m = active.getMt5Status();
+      const rejectedCount = m.recentCommands.filter((c) => c.status === 'rejected').length;
+      return {
+        userId: safeId,
+        selectedBrokerId: m.selectedBrokerId,
+        selectedBrokerName: m.selectedBrokerName,
+        selectedBrokerServer: m.selectedBrokerServer,
+        expectedAccountLogin: m.expectedAccountLogin,
+        expectedBrokerServer: m.expectedBrokerServer,
+        symbolSuffix: m.symbolSuffix,
+        connected: m.connected,
+        eaVersion: m.eaVersion ?? null,
+        quotesSyncedCount: m.quotesSyncedCount ?? 0,
+        setupStatus: m.setupStatus ?? 'none',
+        setupRequestedAt: m.setupRequestedAt ?? null,
+        adminSetupNote: m.adminSetupNote ?? null,
+        tokenSource: m.tokenSource,
+        tokenLength: m.tokenLength,
+        tokenAvailable: active.hasTokenInMemory(),
+        rotationGraceUntil: m.rotationGraceUntil,
+        mode: m.mode,
+        accountLogin: m.accountLogin,
+        brokerServer: m.brokerServer,
+        lastHeartbeatAt: m.lastHeartbeatAt,
+        pingMs: m.pingMs,
+        rejectedCount,
+      };
+    }
+
+    const ws = this.loadWorkspace(safeId);
+    return {
+      userId: safeId,
+      selectedBrokerId: ws?.selectedBrokerId || 'custom',
+      selectedBrokerName: ws?.selectedBrokerName || 'Not Configured',
+      selectedBrokerServer: ws?.selectedBrokerServer || '',
+      expectedAccountLogin: ws?.expectedAccountLogin ?? null,
+      expectedBrokerServer: ws?.expectedBrokerServer ?? null,
+      symbolSuffix: ws?.symbolSuffix || '',
+      connected: false,
+      eaVersion: null,
+      quotesSyncedCount: 0,
+      setupStatus: ws?.setupStatus ?? 'none',
+      setupRequestedAt: ws?.setupRequestedAt ?? null,
+      adminSetupNote: ws?.adminSetupNote ?? null,
+      tokenSource: ws?.mt5TokenSource || 'generated',
+      tokenLength: ws?.mt5TokenLen || 0,
+      tokenAvailable: false,
+      rotationGraceUntil: ws?.previousTokenGraceUntil ?? null,
+      mode: ws?.executionMode || 'paper',
+      accountLogin: null,
+      brokerServer: null,
+      lastHeartbeatAt: null,
+      pingMs: null,
+      rejectedCount: 0,
+    };
   }
 
   /**

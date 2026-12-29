@@ -225,6 +225,21 @@ export interface Mt5OrderCommand {
   latencyMs?: number;
 }
 
+export interface BrokerQuoteSnapshot {
+  symbol: string;
+  bid: number;
+  ask: number;
+  digits: number;
+  point: number;
+  stopsLevel: number;
+  freezeLevel: number;
+  volMin: number;
+  volMax: number;
+  volStep: number;
+  tradeMode?: number;
+  updatedAt: number;
+}
+
 export interface Mt5BridgeStatus {
   connected: boolean;
   mode: ExecutionMode;
@@ -254,6 +269,11 @@ export interface Mt5BridgeStatus {
   tokenSource: 'env' | 'generated' | 'rotated' | 'custom';
   tokenAvailable?: boolean;
   rotationGraceUntil: number | null;
+  eaVersion?: string | null;
+  quotesSyncedCount?: number;
+  setupStatus?: 'none' | 'pending' | 'configured';
+  setupRequestedAt?: number | null;
+  adminSetupNote?: string | null;
 }
 
 export interface AccountSnapshot {

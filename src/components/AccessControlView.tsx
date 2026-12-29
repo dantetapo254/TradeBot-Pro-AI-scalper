@@ -3,9 +3,12 @@ import {
   Ban,
   Check,
   Copy,
+  Download,
   KeyRound,
   Lock,
+  RefreshCw,
   RotateCcw,
+  Server,
   ShieldCheck,
   Smartphone,
   Trash2,
@@ -13,11 +16,41 @@ import {
   Users,
 } from 'lucide-react';
 import { formatAgo } from '../lib/format';
+import { getBrokerServers } from '../lib/brokers';
 import type { AuthUserSummary, SecretKeySummary, UserRole } from '../types/auth';
 
 interface AccessControlViewProps {
   apiFetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
   currentUserId: string;
+}
+
+interface BridgeRequestRow {
+  userId: string;
+  displayName: string;
+  role: UserRole;
+  active: boolean;
+  selectedBrokerId: string;
+  selectedBrokerName: string;
+  selectedBrokerServer: string;
+  expectedAccountLogin: string | null;
+  expectedBrokerServer: string | null;
+  symbolSuffix: string;
+  connected: boolean;
+  eaVersion: string | null;
+  quotesSyncedCount: number;
+  setupStatus: 'none' | 'pending' | 'configured';
+  setupRequestedAt: number | null;
+  adminSetupNote: string | null;
+  tokenSource: 'env' | 'generated' | 'rotated' | 'custom';
+  tokenLength: number;
+  tokenAvailable: boolean;
+  rotationGraceUntil: number | null;
+  mode: 'paper' | 'mt5_live';
+  accountLogin: string | null;
+  brokerServer: string | null;
+  lastHeartbeatAt: number | null;
+  pingMs: number | null;
+  rejectedCount: number;
 }
 
 function generateRandomPasscode(): string {
@@ -30,8 +63,23 @@ function generateRandomPasscode(): string {
 export function AccessControlView({ apiFetch, currentUserId }: AccessControlViewProps) {
   const [keys, setKeys] = useState<SecretKeySummary[]>([]);
   const [users, setUsers] = useState<AuthUserSummary[]>([]);
+  const [bridgeRequests, setBridgeRequests] = useState<BridgeRequestRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+
+  // Per-user bridge configuration drawer state
+  const [selectedBridgeUserId, setSelectedBridgeUserId] = useState<string | null>(null);
+  const [cfgLogin, setCfgLogin] = useState('');
+  const [cfgServer, setCfgServer] = useState('');
+  const [cfgSuffix, setCfgSuffix] = useState('');
+  const [cfgNote, setCfgNote] = useState('');
+  const [cfgToken, setCfgToken] = useState('');
+  const [cfgTokenMeta, setCfgTokenMeta] = useState<{ tokenLength: number; tokenAvailable: boolean; tokenSource: string } | null>(null);
+  const [cfgCustomToken, setCfgCustomToken] = useState('');
+  const [cfgShowToken, setCfgShowToken] = useState(false);
+  const [cfgSaving, setCfgSaving] = useState(false);
+  const [cfgMsg, setCfgMsg] = useState<{ text: string; tone: 'ok' | 'err' } | null>(null);
+  const [cfgCopied, setCfgCopied] = useState(false);
 
   // Create saved user with passcode state
   const [userDisplayName, setUserDisplayName] = useState('');
@@ -61,7 +109,11 @@ export function AccessControlView({ apiFetch, currentUserId }: AccessControlView
     setLoading(true);
     setError(null);
     try {
-      const [kRes, uRes] = await Promise.all([apiFetch('/api/admin/keys'), apiFetch('/api/admin/users')]);
+      const [kRes, uRes, bRes] = await Promise.all([
+        apiFetch('/api/admin/keys'),
+        apiFetch('/api/admin/users'),
+        apiFetch('/api/admin/bridge-requests'),
+      ]);
       if (!kRes.ok || !uRes.ok) {
         throw new Error('Administrator privileges required.');
       }
@@ -69,6 +121,10 @@ export function AccessControlView({ apiFetch, currentUserId }: AccessControlView
       const uData = await uRes.json();
       setKeys(kData.keys || []);
       setUsers(uData.users || []);
+      if (bRes.ok) {
+        const bData = await bRes.json();
+        setBridgeRequests(bData.requests || []);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load access records.');
     } finally {
@@ -206,6 +262,132 @@ export function AccessControlView({ apiFetch, currentUserId }: AccessControlView
       setTimeout(() => setCopiedUserPass(false), 1800);
     }
   };
+
+  const openBridgeConfig = async (row: BridgeRequestRow) => {
+    if (selectedBridgeUserId === row.userId) {
+      setSelectedBridgeUserId(null);
+      return;
+    }
+    setSelectedBridgeUserId(row.userId);
+    setCfgLogin(row.expectedAccountLogin || '');
+    setCfgServer(row.expectedBrokerServer || row.selectedBrokerServer || '');
+    setCfgSuffix(row.symbolSuffix || '');
+    setCfgNote(row.adminSetupNote || '');
+    setCfgToken('');
+    setCfgCustomToken('');
+    setCfgShowToken(false);
+    setCfgMsg(null);
+    try {
+      const res = await apiFetch(`/api/admin/users/${row.userId}/bridge/token`);
+      if (res.ok) {
+        const d = await res.json();
+        setCfgToken(typeof d.token === 'string' ? d.token : '');
+        setCfgTokenMeta({
+          tokenLength: d.tokenLength || 0,
+          tokenAvailable: Boolean(d.tokenAvailable),
+          tokenSource: d.tokenSource || 'generated',
+        });
+      }
+    } catch {
+      // Ignore transient fetch error
+    }
+  };
+
+  const handleSaveBridgeConfig = async (row: BridgeRequestRow) => {
+    setCfgSaving(true);
+    setCfgMsg(null);
+    try {
+      const res = await apiFetch(`/api/admin/users/${row.userId}/bridge/configure`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          brokerId: row.selectedBrokerId || 'custom_mt5',
+          customServer: cfgServer.trim(),
+          symbolSuffix: cfgSuffix.trim(),
+          login: cfgLogin.trim(),
+          server: cfgServer.trim(),
+          adminSetupNote: cfgNote.trim() || undefined,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not configure bridge.');
+      setCfgMsg({ text: `Saved and marked configured for ${row.displayName}.`, tone: 'ok' });
+      await loadAll();
+    } catch (err) {
+      setCfgMsg({ text: err instanceof Error ? err.message : 'Save failed.', tone: 'err' });
+    } finally {
+      setCfgSaving(false);
+    }
+  };
+
+  const handleRotateUserToken = async (userId: string) => {
+    setCfgSaving(true);
+    setCfgMsg(null);
+    try {
+      const res = await apiFetch(`/api/admin/users/${userId}/bridge/rotate-token`, { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not rotate token.');
+      setCfgToken(data.token || '');
+      setCfgTokenMeta({ tokenLength: data.tokenLength || 0, tokenAvailable: true, tokenSource: 'rotated' });
+      setCfgShowToken(true);
+      setCfgMsg({ text: 'Rotated token (previous token stays valid for 10 min). Copy into user EA.', tone: 'ok' });
+      await loadAll();
+    } catch (err) {
+      setCfgMsg({ text: err instanceof Error ? err.message : 'Rotation failed.', tone: 'err' });
+    } finally {
+      setCfgSaving(false);
+    }
+  };
+
+  const handleSetCustomUserToken = async (userId: string) => {
+    if (cfgCustomToken.trim().length < 12) {
+      setCfgMsg({ text: 'Custom token must be at least 12 characters.', tone: 'err' });
+      return;
+    }
+    setCfgSaving(true);
+    setCfgMsg(null);
+    try {
+      const res = await apiFetch(`/api/admin/users/${userId}/bridge/custom-token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: cfgCustomToken.trim() }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not set custom token.');
+      setCfgToken(data.token || cfgCustomToken.trim());
+      setCfgTokenMeta({ tokenLength: data.tokenLength || 0, tokenAvailable: true, tokenSource: 'custom' });
+      setCfgCustomToken('');
+      setCfgShowToken(true);
+      setCfgMsg({ text: 'Custom X-MT5-Token saved for this user.', tone: 'ok' });
+      await loadAll();
+    } catch (err) {
+      setCfgMsg({ text: err instanceof Error ? err.message : 'Save failed.', tone: 'err' });
+    } finally {
+      setCfgSaving(false);
+    }
+  };
+
+  const handleDownloadUserMq5 = async (row: BridgeRequestRow) => {
+    try {
+      const res = await apiFetch(`/api/admin/users/${row.userId}/bridge/ea-script`);
+      if (!res.ok) throw new Error('Download failed.');
+      const text = await res.text();
+      const blob = new Blob([text], { type: 'application/octet-stream' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `VortexDesk_Bridge_${row.displayName.replace(/[^a-zA-Z0-9_-]/g, '_') || row.userId}.mq5`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setCfgMsg({ text: 'Downloaded VortexDesk_Bridge.mq5 v2.50.', tone: 'ok' });
+    } catch {
+      setCfgMsg({ text: 'Could not download EA script.', tone: 'err' });
+    }
+  };
+
+  const pendingBridgeCount = bridgeRequests.filter((r) => r.setupStatus === 'pending').length;
 
   return (
     <div className="space-y-6">
@@ -396,6 +578,246 @@ export function AccessControlView({ apiFetch, currentUserId }: AccessControlView
             </div>
           )}
         </form>
+      </div>
+
+      {/* User Bridge Setup Requests & Per-User Credential Configuration */}
+      <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f141f] overflow-hidden">
+        <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <Server className="w-4 h-4 text-sky-600 dark:text-sky-400 shrink-0" />
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+              User MT5 Bridge Requests &amp; Configuration
+            </h3>
+            {pendingBridgeCount > 0 && (
+              <span className="rounded bg-amber-100 dark:bg-amber-900/40 px-2 py-0.5 text-[10px] font-semibold text-amber-800 dark:text-amber-300 whitespace-nowrap">
+                {pendingBridgeCount} Pending
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={loadAll}
+            className="text-xs font-medium text-sky-600 dark:text-sky-400 hover:underline whitespace-nowrap"
+          >
+            Refresh
+          </button>
+        </div>
+
+        <div className="divide-y divide-slate-100 dark:divide-slate-800/60">
+          {bridgeRequests.length === 0 ? (
+            <div className="px-4 py-6 text-center text-xs text-slate-500">
+              No users available yet.
+            </div>
+          ) : (
+            bridgeRequests.map((row) => {
+              const isOpen = selectedBridgeUserId === row.userId;
+              const serverOptions = getBrokerServers(row.selectedBrokerId);
+              return (
+                <div key={row.userId} className="text-xs">
+                  <div className="px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="font-semibold text-slate-900 dark:text-white">{row.displayName}</span>
+                        <span className="text-[10px] uppercase tracking-wide text-slate-400">{row.role === 'admin' ? 'Admin' : 'User'}</span>
+                        <span
+                          className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                            row.setupStatus === 'pending'
+                              ? 'bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300'
+                              : row.setupStatus === 'configured'
+                                ? 'bg-emerald-100 dark:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300'
+                                : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400'
+                          }`}
+                        >
+                          {row.setupStatus === 'pending'
+                            ? 'Setup Pending'
+                            : row.setupStatus === 'configured'
+                              ? 'Configured'
+                              : 'Not Requested'}
+                        </span>
+                        <span
+                          className={`text-[10px] font-mono ${
+                            row.connected
+                              ? row.eaVersion === '2.50'
+                                ? 'text-emerald-600 dark:text-emerald-400'
+                                : 'text-amber-600 dark:text-amber-400'
+                              : 'text-slate-400'
+                          }`}
+                        >
+                          {row.connected
+                            ? `EA v${row.eaVersion || 'legacy'} · ${row.quotesSyncedCount} quotes`
+                            : 'Offline'}
+                        </span>
+                      </div>
+                      <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate">
+                        {row.selectedBrokerName} · {row.expectedBrokerServer || row.selectedBrokerServer || 'No server'} · Login:{' '}
+                        {row.expectedAccountLogin || '—'}
+                        {row.symbolSuffix ? ` · suffix "${row.symbolSuffix}"` : ''}
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => openBridgeConfig(row)}
+                      className="rounded-md border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 px-3 py-1.5 text-[11px] font-semibold text-slate-800 dark:text-slate-200 whitespace-nowrap"
+                    >
+                      {isOpen ? 'Close' : 'Configure Bridge'}
+                    </button>
+                  </div>
+
+                  {isOpen && (
+                    <div className="px-4 pb-4 pt-3 bg-slate-50/80 dark:bg-slate-900/50 border-t border-slate-100 dark:border-slate-800 space-y-3">
+                      <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5">
+                        <label className="block">
+                          <span className="text-[11px] text-slate-500 dark:text-slate-400 block mb-1">MT5 Login ID</span>
+                          <input
+                            type="text"
+                            value={cfgLogin}
+                            onChange={(e) => setCfgLogin(e.target.value)}
+                            placeholder="Account login"
+                            className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 font-mono"
+                          />
+                        </label>
+                        <label className="block">
+                          <span className="text-[11px] text-slate-500 dark:text-slate-400 block mb-1">Broker Server</span>
+                          <input
+                            type="text"
+                            list={`srv-${row.userId}`}
+                            value={cfgServer}
+                            onChange={(e) => setCfgServer(e.target.value)}
+                            placeholder="Broker server"
+                            className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 font-mono"
+                          />
+                          {serverOptions.length > 0 && (
+                            <datalist id={`srv-${row.userId}`}>
+                              {serverOptions.map((s) => (
+                                <option key={s} value={s} />
+                              ))}
+                            </datalist>
+                          )}
+                        </label>
+                        <label className="block">
+                          <span className="text-[11px] text-slate-500 dark:text-slate-400 block mb-1">Symbol Suffix</span>
+                          <input
+                            type="text"
+                            value={cfgSuffix}
+                            onChange={(e) => setCfgSuffix(e.target.value)}
+                            placeholder="Optional"
+                            className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 font-mono"
+                          />
+                        </label>
+                        <label className="block">
+                          <span className="text-[11px] text-slate-500 dark:text-slate-400 block mb-1">Admin Note (visible to user)</span>
+                          <input
+                            type="text"
+                            value={cfgNote}
+                            onChange={(e) => setCfgNote(e.target.value)}
+                            placeholder="e.g. Ready on VPS #2"
+                            className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5"
+                          />
+                        </label>
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                          User X-MT5-Token ({cfgTokenMeta?.tokenLength ?? row.tokenLength} chars · {cfgTokenMeta?.tokenSource ?? row.tokenSource})
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <input
+                            readOnly
+                            type={cfgShowToken && cfgToken ? 'text' : 'password'}
+                            value={cfgToken || 'Rotate or set custom token to reveal'}
+                            className="flex-1 min-w-[200px] rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 font-mono"
+                          />
+                          {cfgToken && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => setCfgShowToken((v) => !v)}
+                                className="rounded border border-slate-300 dark:border-slate-700 px-2.5 py-1.5 font-medium"
+                              >
+                                {cfgShowToken ? 'Hide' : 'Reveal'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  navigator.clipboard?.writeText(cfgToken).catch(() => {});
+                                  setCfgCopied(true);
+                                  setTimeout(() => setCfgCopied(false), 1800);
+                                }}
+                                className="inline-flex items-center gap-1 rounded border border-slate-300 dark:border-slate-700 px-2.5 py-1.5 font-medium"
+                              >
+                                {cfgCopied ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
+                                {cfgCopied ? 'Copied' : 'Copy'}
+                              </button>
+                            </>
+                          )}
+                          <button
+                            type="button"
+                            disabled={cfgSaving}
+                            onClick={() => handleRotateUserToken(row.userId)}
+                            className="inline-flex items-center gap-1 rounded border border-slate-300 dark:border-slate-700 px-2.5 py-1.5 font-medium"
+                          >
+                            <RefreshCw className={`w-3 h-3 ${cfgSaving ? 'animate-spin' : ''}`} />
+                            Rotate
+                          </button>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2 pt-1">
+                          <input
+                            type="text"
+                            placeholder="Set custom X-MT5-Token (min 12 chars)"
+                            value={cfgCustomToken}
+                            onChange={(e) => setCfgCustomToken(e.target.value)}
+                            className="flex-1 min-w-[200px] rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 font-mono"
+                          />
+                          <button
+                            type="button"
+                            disabled={cfgSaving || cfgCustomToken.trim().length < 12}
+                            onClick={() => handleSetCustomUserToken(row.userId)}
+                            className="rounded border border-sky-400 dark:border-sky-700 px-3 py-1.5 font-medium text-sky-700 dark:text-sky-300 disabled:opacity-50"
+                          >
+                            Save Custom Token
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 pt-1">
+                        <button
+                          type="button"
+                          disabled={cfgSaving}
+                          onClick={() => handleSaveBridgeConfig(row)}
+                          className="rounded bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white px-3.5 py-1.5 font-semibold"
+                        >
+                          Save &amp; Mark Configured
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDownloadUserMq5(row)}
+                          className="inline-flex items-center gap-1.5 rounded bg-slate-900 dark:bg-sky-600 hover:bg-slate-800 dark:hover:bg-sky-500 text-white px-3.5 py-1.5 font-semibold"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          Download EA v2.50 (.mq5)
+                        </button>
+                      </div>
+
+                      {cfgMsg && (
+                        <div
+                          className={`rounded border px-2.5 py-1.5 text-[11px] ${
+                            cfgMsg.tone === 'ok'
+                              ? 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300'
+                              : 'border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/30 text-rose-700 dark:text-rose-300'
+                          }`}
+                        >
+                          {cfgMsg.text}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </div>
       </div>
 
       {/* Saved Users Table */}

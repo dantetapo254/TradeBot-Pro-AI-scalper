@@ -12,6 +12,7 @@ export interface BrokerProfile {
   category: Exclude<BrokerCategory, 'All'>;
   region: string;
   sampleServer: string;
+  servers?: string[];
   symbolSuffix: string;
   spreadProfile: string;
   hedgingSupported: boolean;
@@ -574,3 +575,149 @@ export const MT5_BROKERS: BrokerProfile[] = [
 export const BROKER_MAP: Record<string, BrokerProfile> = Object.fromEntries(
   MT5_BROKERS.map((b) => [b.id, b])
 );
+
+export const BROKER_SERVERS: Record<string, string[]> = {
+  deriv: [
+    'Deriv-Server',
+    'Deriv-Server-02',
+    'Deriv-Demo',
+    'Deriv-SVG-Server',
+    'Deriv-SVG-Server-02',
+    'DerivVU-Server',
+    'DerivVU-Demo',
+  ],
+  ic_markets: [
+    'ICMarketsSC-MT5-4',
+    'ICMarketsSC-MT5-2',
+    'ICMarketsSC-MT5',
+    'ICMarketsSC-Demo',
+    'ICMarketsEU-MT5',
+    'ICMarketsEU-Demo',
+  ],
+  pepperstone: [
+    'Pepperstone-MT5-Live01',
+    'Pepperstone-MT5-Live02',
+    'Pepperstone-Demo',
+    'PepperstoneUK-Live',
+    'PepperstoneUK-Demo',
+    'PepperstoneBS-MT5-Live01',
+  ],
+  exness: [
+    'Exness-MT5Real',
+    'Exness-MT5Real2',
+    'Exness-MT5Real3',
+    'Exness-MT5Real6',
+    'Exness-MT5Real7',
+    'Exness-MT5Trial',
+    'Exness-MT5Trial2',
+    'Exness-MT5Trial6',
+  ],
+  xm: [
+    'XMGlobal-MT5 4',
+    'XMGlobal-MT5 2',
+    'XMGlobal-MT5 5',
+    'XMGlobal-MT5 7',
+    'XMGlobal-MT5',
+    'XMGlobal-MT5-Demo',
+  ],
+  fp_markets: [
+    'FPMarkets-Live',
+    'FPMarkets-Live2',
+    'FPMarkets-Demo',
+    'FPMarketsLLC-Live',
+    'FPMarketsLLC-Demo',
+  ],
+  tickmill: [
+    'Tickmill-Live',
+    'Tickmill-Live02',
+    'Tickmill-Demo',
+    'TickmillUK-Live',
+    'TickmillUK-Demo',
+    'TickmillEU-Live',
+  ],
+  eightcap: [
+    'Eightcap-Real',
+    'Eightcap-Real2',
+    'Eightcap-Demo',
+    'EightcapGlobal-Live',
+    'EightcapGlobal-Demo',
+  ],
+  fusion_markets: [
+    'FusionMarkets-Live',
+    'FusionMarkets-Live2',
+    'FusionMarkets-Demo',
+  ],
+  vantage: [
+    'VantageInternational-Live',
+    'VantageInternational-Live 2',
+    'VantageInternational-Live 3',
+    'VantageInternational-Demo',
+    'VantageMarkets-Live',
+    'VantageMarkets-Demo',
+  ],
+  blackbull: [
+    'BlackBullMarkets-Live',
+    'BlackBullMarkets-Live2',
+    'BlackBullMarkets-Demo',
+  ],
+  admirals: [
+    'AdmiralsGroup-Live',
+    'AdmiralsGroup-Live2',
+    'AdmiralsGroup-Demo',
+  ],
+  oanda: [
+    'OANDA-v20 Live-1',
+    'OANDA-v20 Practice-1',
+    'OANDA-Prop Trader',
+  ],
+  forex_com: [
+    'FOREX.comGlobal-Live',
+    'FOREX.comGlobal-Demo',
+    'FOREX.comUS-Live',
+    'FOREX.comUS-Demo',
+  ],
+  ig_markets: ['IG-MT5-Live', 'IG-MT5-Demo'],
+  cmc_markets: ['CMCMarkets-Live', 'CMCMarkets-Demo'],
+  swissquote: ['Swissquote-Live', 'Swissquote-Demo'],
+  avatrade: ['Ava-Real 1-MT5', 'Ava-Real 2-MT5', 'Ava-Demo 1-MT5'],
+  fxtm: ['ForexTimeFXTM-MT5', 'ForexTimeFXTM-MT5-Demo'],
+  roboforex: ['RoboForex-ECN', 'RoboForex-Pro', 'RoboForex-Prime', 'RoboForex-Demo'],
+  octafx: ['OctaFX-Real', 'OctaFX-Real2', 'OctaFX-Demo'],
+  fbs: ['FBS-Real', 'FBS-Real-2', 'FBS-Demo'],
+  hfm: ['HFMarketsGlobal-Live', 'HFMarketsGlobal-Live2', 'HFMarketsGlobal-Demo', 'HFMarketsSA-Live'],
+  fxpro: ['FxPro-MT5', 'FxPro-MT5 Live02', 'FxPro-MT5 Demo'],
+  axi: ['Axi-US50-Live', 'Axi-US03-Demo', 'Axi-UK01-Live'],
+  thinkmarkets: ['ThinkMarkets-Live', 'ThinkMarkets-Live2', 'ThinkMarkets-Demo'],
+  darwinex: ['Darwinex-Live', 'Darwinex-Demo', 'Darwinex-Zero'],
+  ftmo: ['FTMO-Server3', 'FTMO-Server4', 'FTMO-Server', 'FTMO-Demo'],
+  funding_pips: ['FundingPips-Real', 'FundingPips-Demo', 'FundingPips2-SIM'],
+  fundednext: ['FundedNext-Server', 'FundedNext-Server2', 'FundedNext-Demo'],
+  the5ers: ['FivePercentOnline-Real', 'FivePercentOnline-Demo'],
+  global_prime: ['GlobalPrime-Live', 'GlobalPrime-Demo'],
+  blueberry: ['BlueberryMarkets-Live', 'BlueberryMarkets-Demo'],
+  go_markets: ['GOMarkets-Live', 'GOMarkets-Demo'],
+  tmgm: ['TradeMaxGlobal-Live', 'TradeMaxGlobal-Demo'],
+  justmarkets: ['JustMarkets-Live', 'JustMarkets-Live2', 'JustMarkets-Demo'],
+  multibank: ['MultiBankFX-Live', 'MultiBankFX-Demo'],
+  pu_prime: ['PUPrime-Live', 'PUPrime-Demo'],
+  vt_markets: ['VTMarkets-Live', 'VTMarkets-Live2', 'VTMarkets-Demo'],
+  moneta: ['MonetaMarkets-Live', 'MonetaMarkets-Demo'],
+  litefinance: ['LiteFinance-MT5-Live', 'LiteFinance-MT5-Demo'],
+  capital_com: ['CapitalCom-Live', 'CapitalCom-Demo'],
+  markets_com: ['MarketsCom-MT5-Live', 'MarketsCom-MT5-Demo'],
+  orbex: ['OrbexGlobal-Live', 'OrbexGlobal-Demo'],
+};
+
+export function getBrokerServers(brokerId: string): string[] {
+  const list = BROKER_SERVERS[brokerId];
+  if (list && list.length > 0) return list;
+  const profile = BROKER_MAP[brokerId];
+  if (profile && profile.sampleServer && brokerId !== 'custom_mt5') {
+    const demoGuess = profile.sampleServer.includes('Live')
+      ? profile.sampleServer.replace(/Live\d*/i, 'Demo')
+      : `${profile.sampleServer}-Demo`;
+    return Array.from(new Set([profile.sampleServer, demoGuess]));
+  }
+  return [];
+}
+

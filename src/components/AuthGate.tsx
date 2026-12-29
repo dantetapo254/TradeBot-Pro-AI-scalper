@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { Fingerprint, KeyRound, Lock, ShieldCheck, Smartphone } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Fingerprint, KeyRound, Lock, ShieldCheck, Smartphone } from 'lucide-react';
 import {
   getDeviceLabel,
   getOrCreateDeviceId,
@@ -8,15 +8,19 @@ import {
   signInWithDeviceBiometric,
 } from '../lib/biometric';
 import { PWAInstallButton } from './PWAInstallButton';
+import { WelcomeTradingBg } from './WelcomeTradingBg';
 import type { AuthSessionPayload, AuthStatusPayload } from '../types/auth';
 
 interface AuthGateProps {
   onAuthenticated: (session: AuthSessionPayload, notice?: string) => void;
+  darkMode?: boolean;
 }
 
 type AuthTab = 'passcode' | 'biometric_login' | 'register_key';
+type GateStage = 'welcome' | 'login';
 
-export function AuthGate({ onAuthenticated }: AuthGateProps) {
+export function AuthGate({ onAuthenticated, darkMode }: AuthGateProps) {
+  const [stage, setStage] = useState<GateStage>('welcome');
   const [status, setStatus] = useState<AuthStatusPayload | null>(null);
   const [tab, setTab] = useState<AuthTab>('passcode');
   const [loading, setLoading] = useState(false);
@@ -35,7 +39,7 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
   const deviceLabel = getDeviceLabel();
 
   useEffect(() => {
-    fetch('/api/auth/status')
+    fetch('/api/auth/status', { credentials: 'include' })
       .then((r) => r.json())
       .then((d: AuthStatusPayload) => {
         setStatus(d);
@@ -67,6 +71,7 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
     try {
       const res = await fetch('/api/auth/bootstrap-admin', {
         method: 'POST',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           displayName: adminName.trim() || 'Administrator',
@@ -97,6 +102,7 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
     try {
       const res = await fetch('/api/auth/passcode-login', {
         method: 'POST',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ passcode: passcode.trim() }),
       });
@@ -134,6 +140,7 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
 
       const chRes = await fetch('/api/auth/register-key/challenge', {
         method: 'POST',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           secretKey: secretKey.trim(),
@@ -154,6 +161,7 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
 
       const vRes = await fetch('/api/auth/register-key/verify', {
         method: 'POST',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           challengeId: chData.challengeId,
@@ -191,6 +199,7 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
 
       const chRes = await fetch('/api/auth/biometric-login/challenge', {
         method: 'POST',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           secretKey: secretKey.trim(),
@@ -209,6 +218,7 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
 
       const vRes = await fetch('/api/auth/biometric-login/verify', {
         method: 'POST',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           challengeId: chData.challengeId,
@@ -228,25 +238,89 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
   };
 
   const needsBootstrap = Boolean(status?.needsAdminBootstrap);
+  const resolvedDark =
+    typeof darkMode === 'boolean'
+      ? darkMode
+      : typeof document !== 'undefined' && document.documentElement.classList.contains('dark');
 
   return (
-    <div className="min-h-screen bg-slate-50 dark:bg-[#0b0f17] text-slate-900 dark:text-slate-100 flex items-center justify-center p-4">
-      <div className="w-full max-w-md space-y-5">
+    <div className="relative min-h-screen overflow-hidden bg-slate-50 dark:bg-[#070b12] text-slate-900 dark:text-slate-100 flex items-center justify-center p-4">
+      <WelcomeTradingBg dark={resolvedDark} />
+      <div className="pointer-events-none absolute inset-0 bg-gradient-to-b from-slate-50/40 via-slate-50/55 to-slate-50/85 dark:from-[#070b12]/35 dark:via-[#070b12]/45 dark:to-[#070b12]/80" />
+
+      {stage === 'welcome' ? (
+        <div className="relative z-10 w-full max-w-lg text-center space-y-6 welcome-rise px-2">
+          <div className="mx-auto w-20 h-20 rounded-3xl p-1 bg-gradient-to-br from-emerald-400/60 via-sky-500/60 to-indigo-500/50 shadow-2xl shadow-sky-950/30">
+            <img
+              src="/pwa-192x192.png"
+              alt="TradePro-Bot"
+              className="w-full h-full rounded-[20px] object-cover"
+            />
+          </div>
+
+          <div className="space-y-2.5">
+            <h1 className="text-3xl sm:text-5xl font-bold tracking-tight text-slate-900 dark:text-white drop-shadow-sm">
+              Welcome to <span className="bg-gradient-to-r from-emerald-500 to-sky-500 bg-clip-text text-transparent">TradePro-Bot</span>
+            </h1>
+            <p className="text-sm sm:text-base text-slate-600 dark:text-slate-300 max-w-md mx-auto leading-relaxed">
+              Precision scalping, live EMA &amp; Bollinger analytics, and isolated MT5 execution across your private workspace.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-center gap-3 text-[11px] font-medium text-slate-600 dark:text-slate-300">
+            <span className="rounded-md border border-emerald-500/30 bg-white/75 dark:bg-slate-900/65 backdrop-blur-sm px-2.5 py-1">
+              EMA 9 · 21 · 50 Ribbon
+            </span>
+            <span className="rounded-md border border-sky-500/30 bg-white/75 dark:bg-slate-900/65 backdrop-blur-sm px-2.5 py-1">
+              Bollinger Bands &amp; Volume
+            </span>
+            <span className="rounded-md border border-indigo-500/30 bg-white/75 dark:bg-slate-900/65 backdrop-blur-sm px-2.5 py-1">
+              Live MT5 Broker Sync
+            </span>
+          </div>
+
+          <div className="flex flex-col items-center gap-3 pt-1">
+            <button
+              type="button"
+              onClick={() => setStage('login')}
+              className="inline-flex items-center justify-center gap-2 rounded-xl bg-slate-900 dark:bg-sky-600 hover:bg-slate-800 dark:hover:bg-sky-500 text-white px-8 py-3.5 text-sm font-semibold shadow-xl shadow-slate-900/20 dark:shadow-sky-900/30 transition-all hover:scale-[1.02] active:scale-[0.98] cursor-pointer"
+            >
+              Enter Login
+              <ArrowRight className="w-4 h-4" />
+            </button>
+            <div className="w-full max-w-xs">
+              <PWAInstallButton />
+            </div>
+          </div>
+        </div>
+      ) : (
+      <div className="relative z-10 w-full max-w-md space-y-5 welcome-rise">
         <div className="text-center space-y-2">
+          <button
+            type="button"
+            onClick={() => {
+              setStage('welcome');
+              setError(null);
+            }}
+            className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white transition-colors mb-1 cursor-pointer"
+          >
+            <ArrowLeft className="w-3 h-3" />
+            Back to Welcome
+          </button>
           <img
             src="/pwa-192x192.png"
-            alt="Tradepro-BOT"
+            alt="TradePro-Bot"
             className="w-14 h-14 mx-auto rounded-2xl shadow-md"
           />
           <h1 className="text-xl font-bold tracking-tight text-slate-900 dark:text-white">
-            Tradepro-BOT
+            TradePro-Bot
           </h1>
-          <p className="text-xs text-slate-500 dark:text-slate-400">
+          <p className="text-xs text-slate-600 dark:text-slate-300">
             Secure access to your trading terminal
           </p>
         </div>
 
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f141f] shadow-xl overflow-hidden">
+        <div className="rounded-xl border border-slate-200/90 dark:border-slate-700/80 bg-white/92 dark:bg-[#0f141f]/90 backdrop-blur-md shadow-2xl overflow-hidden">
           {!needsBootstrap && (
             <div className="grid grid-cols-3 border-b border-slate-200 dark:border-slate-800 text-[11px] font-semibold">
               <button
@@ -454,6 +528,7 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
 
         <PWAInstallButton />
       </div>
+      )}
     </div>
   );
 }

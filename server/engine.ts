@@ -4,6 +4,7 @@ import type {
   BacktestResult,
   BotSnapshot,
   BreakoutSignal,
+  BrokerQuoteSnapshot,
   Candle,
   CandlestickPattern,
   ClosedTrade,
@@ -93,6 +94,9 @@ export interface PersistedWorkspaceState {
   startingBalance?: number;
   closedTrades?: ClosedTrade[];
   positions?: OpenPosition[];
+  setupStatus?: 'none' | 'pending' | 'configured';
+  setupRequestedAt?: number | null;
+  adminSetupNote?: string | null;
   updatedAt?: number;
 }
 
@@ -146,6 +150,11 @@ export class ScalpingEngine {
   private lastRejectedAt: number | null = null;
   private lastRejectedReason: string | null = null;
   private usingEnvSecret = false;
+  private eaVersion: string | null = null;
+  private brokerQuotes = new Map<string, BrokerQuoteSnapshot>();
+  private setupStatus: 'none' | 'pending' | 'configured' = 'none';
+  private setupRequestedAt: number | null = null;
+  private adminSetupNote: string | null = null;
 
   private listeners = new Set<SnapshotListener>();
   private tickTimer: NodeJS.Timeout | null = null;
@@ -213,6 +222,11 @@ export class ScalpingEngine {
       }
       if (Array.isArray(init.closedTrades)) this.closedTrades = init.closedTrades.slice(0, 120);
       if (Array.isArray(init.positions)) this.positions = init.positions.slice(0, 50);
+      if (init.setupStatus === 'pending' || init.setupStatus === 'configured' || init.setupStatus === 'none') {
+        this.setupStatus = init.setupStatus;
+      }
+      this.setupRequestedAt = typeof init.setupRequestedAt === 'number' ? init.setupRequestedAt : null;
+      this.adminSetupNote = typeof init.adminSetupNote === 'string' ? init.adminSetupNote : null;
     }
 
     this.equityCurve = [{ time: Date.now() - 60_000, equity: this.balance, balance: this.balance }];
@@ -242,6 +256,9 @@ export class ScalpingEngine {
       startingBalance: this.startingBalance,
       closedTrades: this.closedTrades.slice(0, 120),
       positions: this.positions.slice(0, 50),
+      setupStatus: this.setupStatus,
+      setupRequestedAt: this.setupRequestedAt,
+      adminSetupNote: this.adminSetupNote,
       updatedAt: Date.now(),
     };
   }
@@ -835,44 +852,102 @@ export class ScalpingEngine {
     }
 
     const cfg = state.config;
-    const entry = params.side === 'BUY' ? state.ask : state.bid;
+    const brokerSym = this.formatBrokerSymbol(cfg);
+    const liveQuote = this.findBrokerQuote(cfg);
+
+    if (liveQuote && liveQuote.tradeMode === 0) {
+      throw new Error(`Broker reports trading is disabled for ${brokerSym}.`);
+    }
+
+    const useLiveQuote = Boolean(liveQuote && liveQuote.bid > 0 && liveQuote.ask > 0);
+    const entry = useLiveQuote
+      ? params.side === 'BUY'
+        ? liveQuote!.ask
+        : liveQuote!.bid
+      : params.side === 'BUY'
+        ? state.ask
+        : state.bid;
+    const digits = useLiveQuote ? Math.max(0, Math.min(8, liveQuote!.digits)) : cfg.digits;
+    const point = useLiveQuote && liveQuote!.point > 0 ? liveQuote!.point : cfg.pointValue;
+    const factor = Math.pow(10, digits);
+    const roundToDigits = (val: number) => Math.round(val * factor) / factor;
+
     const safe = this.computeSafeStopDistances(
       cfg,
       state,
       entry,
       this.riskSettings.slAtrMultiplier,
-      this.riskSettings.tpAtrMultiplier
+      this.riskSettings.tpAtrMultiplier,
+      useLiveQuote ? liveQuote! : undefined
     );
 
-    let stopLoss =
-      params.stopLoss && Number.isFinite(params.stopLoss) && params.stopLoss > 0
-        ? roundPrice(params.stopLoss, cfg)
-        : roundPrice(params.side === 'BUY' ? entry - safe.slDist : entry + safe.slDist, cfg);
-    let takeProfit =
-      params.takeProfit && Number.isFinite(params.takeProfit) && params.takeProfit > 0
-        ? roundPrice(params.takeProfit, cfg)
-        : roundPrice(params.side === 'BUY' ? entry + safe.tpDist : entry - safe.tpDist, cfg);
+    let stopLoss = 0;
+    let takeProfit = 0;
+    let slDistance = roundToDigits(safe.slDist);
+    let tpDistance = roundToDigits(safe.tpDist);
 
-    // Guarantee valid stop orientation & minimum broker-safe distance
-    if (params.side === 'BUY') {
-      if (stopLoss >= entry - safe.minBrokerFloor) stopLoss = roundPrice(entry - safe.slDist, cfg);
-      if (takeProfit <= entry + safe.minBrokerFloor) takeProfit = roundPrice(entry + safe.tpDist, cfg);
+    if (useLiveQuote) {
+      // Anchor strictly to the broker's real live Bid/Ask & directional rounding
+      const floorDist = safe.minBrokerFloor;
+      let rawSl =
+        params.stopLoss && Number.isFinite(params.stopLoss) && params.stopLoss > 0
+          ? params.stopLoss
+          : params.side === 'BUY'
+            ? liveQuote!.bid - safe.slDist
+            : liveQuote!.ask + safe.slDist;
+      let rawTp =
+        params.takeProfit && Number.isFinite(params.takeProfit) && params.takeProfit > 0
+          ? params.takeProfit
+          : params.side === 'BUY'
+            ? liveQuote!.ask + safe.tpDist
+            : liveQuote!.bid - safe.tpDist;
+
+      if (params.side === 'BUY') {
+        if (rawSl > liveQuote!.bid - floorDist) rawSl = liveQuote!.bid - safe.slDist;
+        if (rawTp < liveQuote!.ask + floorDist) rawTp = liveQuote!.ask + safe.tpDist;
+        stopLoss = Math.floor(rawSl * factor) / factor;
+        takeProfit = Math.ceil(rawTp * factor) / factor;
+      } else {
+        if (rawSl < liveQuote!.ask + floorDist) rawSl = liveQuote!.ask + safe.slDist;
+        if (rawTp > liveQuote!.bid - floorDist) rawTp = liveQuote!.bid - safe.tpDist;
+        stopLoss = Math.ceil(rawSl * factor) / factor;
+        takeProfit = Math.floor(rawTp * factor) / factor;
+      }
+      if (stopLoss <= 0) stopLoss = 0;
+      if (takeProfit <= 0) takeProfit = 0;
+      slDistance = roundToDigits(Math.max(floorDist, Math.abs(entry - stopLoss)));
+      tpDistance = roundToDigits(Math.max(floorDist, Math.abs(takeProfit - entry)));
     } else {
-      if (stopLoss <= entry + safe.minBrokerFloor) stopLoss = roundPrice(entry + safe.slDist, cfg);
-      if (takeProfit >= entry - safe.minBrokerFloor) takeProfit = roundPrice(entry - safe.tpDist, cfg);
+      // No live broker quote synced yet for this symbol:
+      // Send stopLoss=0 & takeProfit=0 so older EAs never blast stale simulated prices
+      // into a real MT5 market, while v2.50 anchors slDistance/tpDistance to live ticks.
+      stopLoss = 0;
+      takeProfit = 0;
+      slDistance = roundToDigits(Math.max(safe.minBrokerFloor, safe.slDist));
+      tpDistance = roundToDigits(Math.max(safe.minBrokerFloor, safe.tpDist));
     }
 
-    const cleanLots = Math.max(0.001, Math.min(500, Math.round(params.lotSize * 1000) / 1000));
-    const factor = Math.pow(10, cfg.digits);
-    const slDistance = Math.round(Math.max(safe.minBrokerFloor, Math.abs(entry - stopLoss)) * factor) / factor;
-    const tpDistance = Math.round(Math.max(safe.minBrokerFloor, Math.abs(takeProfit - entry)) * factor) / factor;
+    let cleanLots = Math.max(0.001, Math.min(500, Math.round(params.lotSize * 1000) / 1000));
+    if (useLiveQuote) {
+      const vmin = liveQuote!.volMin > 0 ? liveQuote!.volMin : 0.01;
+      const vmax = liveQuote!.volMax > 0 ? liveQuote!.volMax : 500;
+      const vstep = liveQuote!.volStep > 0 ? liveQuote!.volStep : 0.01;
+      cleanLots = Math.floor(cleanLots / vstep + 0.000001) * vstep;
+      cleanLots = Math.min(vmax, Math.max(vmin, cleanLots));
+      const vDigits = vstep >= 1 ? 0 : vstep >= 0.1 ? 1 : vstep >= 0.01 ? 2 : 3;
+      cleanLots = Number(cleanLots.toFixed(vDigits));
+    }
+    if (point > 0 && slDistance < point * 10) {
+      slDistance = roundToDigits(point * 25);
+    }
+
     const cmd: Mt5OrderCommand = {
       id: `CMD-${crypto.randomBytes(4).toString('hex').toUpperCase()}`,
       type: 'OPEN',
-      symbol: this.formatBrokerSymbol(cfg),
+      symbol: brokerSym,
       side: params.side,
       lotSize: cleanLots,
-      price: entry,
+      price: useLiveQuote ? roundToDigits(entry) : entry,
       stopLoss,
       takeProfit,
       slDistance,
@@ -888,38 +963,83 @@ export class ScalpingEngine {
       id: `ALT-${Date.now()}`,
       severity: 'success',
       title: `Queued MT5 ${cmd.side} ${cmd.symbol}`,
-      message: `${cmd.lotSize?.toFixed(2)} lots dispatched to ${mt5Status.brokerServer || mt5Status.selectedBrokerName}.`,
+      message: `${cmd.lotSize?.toFixed(2)} lots dispatched${useLiveQuote ? ' (broker-synced stops)' : ' (live-tick stops)'} to ${mt5Status.brokerServer || mt5Status.selectedBrokerName}.`,
       timestamp: Date.now(),
     });
     return cmd;
   }
 
+  private findBrokerQuote(cfg: InstrumentConfig): BrokerQuoteSnapshot | null {
+    const now = Date.now();
+    const maxAgeMs = 5 * 60_000;
+    const candidates = new Set<string>();
+    const push = (s: string) => {
+      const k = s.trim().toLowerCase();
+      if (k) candidates.add(k);
+    };
+    push(this.formatBrokerSymbol(cfg));
+    push(cfg.mt5Symbol);
+    push(cfg.symbol);
+    const dotBase = cfg.mt5Symbol.split('.')[0];
+    push(dotBase);
+    if (this.symbolSuffix) push(`${dotBase}${this.symbolSuffix}`);
+    if (cfg.symbol === 'NAS100' || dotBase === 'USTEC') {
+      ['USTEC', 'NAS100', 'US100', 'NDX100', 'USTEC_x100'].forEach(push);
+    } else if (cfg.symbol === 'SPY') {
+      ['SPY', 'SPY.US', 'US500', 'SPX500', 'SP500'].forEach(push);
+    } else if (cfg.symbol === 'QQQ') {
+      ['QQQ', 'QQQ.US', 'NAS100', 'USTEC', 'US100'].forEach(push);
+    } else if (cfg.symbol === 'XAUUSD') {
+      ['XAUUSD', 'GOLD', 'XAUUSDm'].forEach(push);
+    } else if (cfg.symbol === 'V75') {
+      ['Volatility 75 Index', 'R_75', 'V75'].forEach(push);
+    } else if (cfg.symbol === 'V100') {
+      ['Volatility 100 Index', 'R_100', 'V100'].forEach(push);
+    }
+    for (const key of candidates) {
+      const q = this.brokerQuotes.get(key);
+      if (q && now - q.updatedAt <= maxAgeMs) return q;
+    }
+    return null;
+  }
+
   /**
    * Computes generous broker-safe SL/TP distances so stops pass MT5 StopsLevel,
    * FreezeLevel, spread, and tick-movement checks across Forex, Metals, Indices,
-   * Crypto, Stocks, and Synthetics.
+   * Crypto, Stocks, and Synthetics. Uses real broker quote specs when synced.
    */
   private computeSafeStopDistances(
     cfg: InstrumentConfig,
     state: SymbolRuntimeState,
     entry: number,
     slAtrMult: number,
-    tpAtrMult: number
+    tpAtrMult: number,
+    liveQuote?: BrokerQuoteSnapshot
   ): { slDist: number; tpDist: number; minBrokerFloor: number } {
-    const spreadFloor = cfg.pointValue * Math.max(state.spreadPoints, cfg.spreadPoints) * 4.5;
+    const point = liveQuote && liveQuote.point > 0 ? liveQuote.point : cfg.pointValue;
+    const brokerSpread =
+      liveQuote && liveQuote.ask > liveQuote.bid ? liveQuote.ask - liveQuote.bid : point * Math.max(state.spreadPoints, cfg.spreadPoints);
+    const levelDist = liveQuote
+      ? Math.max(liveQuote.stopsLevel || 0, liveQuote.freezeLevel || 0) * point
+      : 0;
+    const spreadFloor = brokerSpread * 3.5;
     const pctBase =
       cfg.category === 'Crypto'
-        ? 0.0035
+        ? 0.004
         : cfg.category === 'Indices' || cfg.category === 'Commodities' || cfg.category === 'Synthetics'
-          ? 0.0018
+          ? 0.0022
           : cfg.category === 'Stocks'
-            ? 0.0025
-            : 0.00075;
+            ? 0.003
+            : 0.0009;
     const pctFloor = entry * pctBase;
-    const minBrokerFloor = Math.max(spreadFloor, pctFloor, cfg.pointValue * 25);
-    const atr = Math.max(state.indicators1m.atr14, minBrokerFloor * 0.65);
-    const slDist = Math.max(atr * slAtrMult, minBrokerFloor * 1.25);
-    const tpDist = Math.max(atr * tpAtrMult, slDist * 1.3, minBrokerFloor * 1.5);
+    const minBrokerFloor = Math.max(levelDist * 1.4 + brokerSpread * 2.5, spreadFloor, pctFloor, point * 30);
+    const scaledAtr =
+      liveQuote && state.lastPrice > 0
+        ? state.indicators1m.atr14 * (entry / state.lastPrice)
+        : state.indicators1m.atr14;
+    const atr = Math.max(scaledAtr, minBrokerFloor * 0.7);
+    const slDist = Math.max(atr * slAtrMult, minBrokerFloor * 1.3);
+    const tpDist = Math.max(atr * tpAtrMult, slDist * 1.3, minBrokerFloor * 1.6);
     return { slDist, tpDist, minBrokerFloor };
   }
 
@@ -1508,20 +1628,73 @@ export class ScalpingEngine {
   }
 
   public recordMt5Heartbeat(payload: {
+    eaVersion?: string;
     login?: string;
     server?: string;
     equity?: number;
     balance?: number;
     leverage?: string;
     pingMs?: number;
+    quotes?: unknown[];
   }): void {
-    this.mt5LastHeartbeatAt = Date.now();
+    const now = Date.now();
+    this.mt5LastHeartbeatAt = now;
+    if (typeof payload.eaVersion === 'string') {
+      this.eaVersion = payload.eaVersion.replace(/[^0-9a-zA-Z._-]/g, '').slice(0, 16) || null;
+    }
     if (typeof payload.login === 'string') this.mt5AccountLogin = payload.login.slice(0, 32);
     if (typeof payload.server === 'string') this.mt5BrokerServer = payload.server.slice(0, 64);
     if (typeof payload.equity === 'number' && Number.isFinite(payload.equity)) this.mt5AccountEquity = payload.equity;
     if (typeof payload.balance === 'number' && Number.isFinite(payload.balance)) this.mt5AccountBalance = payload.balance;
     if (typeof payload.leverage === 'string') this.mt5AccountLeverage = payload.leverage.slice(0, 16);
     if (typeof payload.pingMs === 'number' && Number.isFinite(payload.pingMs)) this.mt5PingMs = Math.max(0, Math.round(payload.pingMs));
+    if (Array.isArray(payload.quotes)) {
+      const cap = Math.min(payload.quotes.length, 64);
+      for (let i = 0; i < cap; i++) {
+        const q = payload.quotes[i] as Record<string, unknown>;
+        if (!q || typeof q.symbol !== 'string') continue;
+        const sym = q.symbol.trim().slice(0, 40);
+        const bid = Number(q.bid);
+        const ask = Number(q.ask);
+        if (!sym || !Number.isFinite(bid) || !Number.isFinite(ask) || bid <= 0 || ask <= 0 || ask < bid) continue;
+        const digits = Number.isFinite(Number(q.digits)) ? Math.max(0, Math.min(8, Math.round(Number(q.digits)))) : 5;
+        const point = Number.isFinite(Number(q.point)) && Number(q.point) > 0 ? Number(q.point) : Math.pow(10, -digits);
+        const entry: BrokerQuoteSnapshot = {
+          symbol: sym,
+          bid,
+          ask,
+          digits,
+          point,
+          stopsLevel: Number.isFinite(Number(q.stopsLevel)) ? Math.max(0, Number(q.stopsLevel)) : 0,
+          freezeLevel: Number.isFinite(Number(q.freezeLevel)) ? Math.max(0, Number(q.freezeLevel)) : 0,
+          volMin: Number.isFinite(Number(q.volMin)) && Number(q.volMin) > 0 ? Number(q.volMin) : 0.01,
+          volMax: Number.isFinite(Number(q.volMax)) && Number(q.volMax) > 0 ? Number(q.volMax) : 100,
+          volStep: Number.isFinite(Number(q.volStep)) && Number(q.volStep) > 0 ? Number(q.volStep) : 0.01,
+          tradeMode: Number.isFinite(Number(q.tradeMode)) ? Number(q.tradeMode) : undefined,
+          updatedAt: now,
+        };
+        this.brokerQuotes.set(sym.toLowerCase(), entry);
+      }
+    }
+  }
+
+  public requestBridgeSetup(note?: string): Mt5BridgeStatus {
+    this.setupStatus = 'pending';
+    this.setupRequestedAt = Date.now();
+    if (typeof note === 'string') {
+      this.adminSetupNote = note.trim().slice(0, 200) || null;
+    }
+    this.persistState();
+    return this.getMt5Status();
+  }
+
+  public markBridgeSetupConfigured(note?: string): Mt5BridgeStatus {
+    this.setupStatus = 'configured';
+    if (typeof note === 'string') {
+      this.adminSetupNote = note.trim().slice(0, 200) || null;
+    }
+    this.persistState();
+    return this.getMt5Status();
   }
 
   public setExpectedMt5Account(payload: { login?: string; server?: string }): Mt5BridgeStatus {
@@ -1668,6 +1841,11 @@ export class ScalpingEngine {
         this.previousTokenGraceUntil && Date.now() < this.previousTokenGraceUntil
           ? this.previousTokenGraceUntil
           : null,
+      eaVersion: this.eaVersion,
+      quotesSyncedCount: this.brokerQuotes.size,
+      setupStatus: this.setupStatus,
+      setupRequestedAt: this.setupRequestedAt,
+      adminSetupNote: this.adminSetupNote,
     };
   }
 

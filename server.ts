@@ -49,10 +49,66 @@ function getUserEngine(req: AuthedRequest): ScalpingEngine {
   return req.userEngine;
 }
 
+const SESSION_COOKIE_NAME = 'vd_session';
+
+function parseCookies(rawCookieHeader: string | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!rawCookieHeader) return out;
+  for (const part of rawCookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (!key) continue;
+    try {
+      out[key] = decodeURIComponent(val);
+    } catch {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
+function isSecureRequest(req: Request): boolean {
+  const fwd = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  return req.secure || fwd === 'https';
+}
+
+function setSessionCookie(req: Request, res: Response, token: string, expiresAt: number): void {
+  const maxAgeSec = Math.max(60, Math.floor((expiresAt - Date.now()) / 1000));
+  const secure = isSecureRequest(req);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'Path=/',
+    'HttpOnly',
+    `Max-Age=${maxAgeSec}`,
+    secure ? 'SameSite=None' : 'SameSite=Lax',
+  ];
+  if (secure) parts.push('Secure');
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function clearSessionCookie(req: Request, res: Response): void {
+  const secure = isSecureRequest(req);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=`,
+    'Path=/',
+    'HttpOnly',
+    'Max-Age=0',
+    secure ? 'SameSite=None' : 'SameSite=Lax',
+  ];
+  if (secure) parts.push('Secure');
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
 function extractBearerToken(req: Request): string | undefined {
   const header = req.headers.authorization;
   if (typeof header === 'string' && header.toLowerCase().startsWith('bearer ')) {
     return header.slice(7).trim();
+  }
+  const cookies = parseCookies(req.headers.cookie);
+  if (cookies[SESSION_COOKIE_NAME]) {
+    return cookies[SESSION_COOKIE_NAME];
   }
   if (typeof req.query.token === 'string' && req.query.token.trim()) {
     return req.query.token.trim();
@@ -138,6 +194,8 @@ app.get('/api/auth/status', (_req: Request, res: Response) => {
 app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res: Response) => {
   const s = req.authSession!;
   res.json({
+    sessionToken: null,
+    redirectTo: s.role === 'admin' ? 'admin' : 'user',
     user: {
       id: s.userId,
       displayName: s.displayName,
@@ -160,6 +218,7 @@ app.post('/api/auth/bootstrap-admin', (req: Request, res: Response) => {
   try {
     const body = req.body ?? {};
     const session = authManager.bootstrapAdmin(String(body.displayName || ''), String(body.password || ''));
+    setSessionCookie(req, res, session.sessionToken, session.expiresAt);
     res.status(201).json(session);
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to claim admin account.' });
@@ -169,6 +228,7 @@ app.post('/api/auth/bootstrap-admin', (req: Request, res: Response) => {
 app.post('/api/auth/admin-login', (req: Request, res: Response) => {
   try {
     const session = authManager.adminLogin(String(req.body?.password || ''));
+    setSessionCookie(req, res, session.sessionToken, session.expiresAt);
     res.json(session);
   } catch (err) {
     res.status(401).json({ error: err instanceof Error ? err.message : 'Invalid admin credentials.' });
@@ -178,6 +238,7 @@ app.post('/api/auth/admin-login', (req: Request, res: Response) => {
 app.post('/api/auth/passcode-login', (req: Request, res: Response) => {
   try {
     const session = authManager.passcodeLogin(String(req.body?.passcode || ''));
+    setSessionCookie(req, res, session.sessionToken, session.expiresAt);
     res.json(session);
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Invalid passcode.';
@@ -215,6 +276,7 @@ app.post('/api/auth/register-key/verify', (req: Request, res: Response) => {
         typeof body.devicePublicKeySpkiBase64 === 'string' ? body.devicePublicKeySpkiBase64 : undefined,
       signatureBase64Url: typeof body.signatureBase64Url === 'string' ? body.signatureBase64Url : undefined,
     });
+    setSessionCookie(req, res, session.sessionToken, session.expiresAt);
     res.status(201).json(session);
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Biometric registration failed.' });
@@ -245,6 +307,7 @@ app.post('/api/auth/biometric-login/verify', (req: Request, res: Response) => {
       webauthnCredId: typeof body.webauthnCredId === 'string' ? body.webauthnCredId : undefined,
       signatureBase64Url: typeof body.signatureBase64Url === 'string' ? body.signatureBase64Url : undefined,
     });
+    setSessionCookie(req, res, session.sessionToken, session.expiresAt);
     res.json(session);
   } catch (err) {
     res.status(401).json({ error: err instanceof Error ? err.message : 'Biometric sign-in failed.' });
@@ -253,6 +316,7 @@ app.post('/api/auth/biometric-login/verify', (req: Request, res: Response) => {
 
 app.post('/api/auth/logout', (req: Request, res: Response) => {
   authManager.revokeSession(extractBearerToken(req));
+  clearSessionCookie(req, res);
   res.json({ ok: true });
 });
 
@@ -348,6 +412,170 @@ app.post('/api/admin/users/:id/toggle', requireAdmin, (req: Request, res: Respon
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Could not update user status.' });
   }
+});
+
+function resolveTargetBridgeEngine(userId: string): { displayName: string; role: UserRole; engine: ScalpingEngine } | null {
+  const users = authManager.listUsers();
+  const matched = users.find((u) => u.id === userId);
+  if (!matched) return null;
+  return {
+    displayName: matched.displayName,
+    role: matched.role,
+    engine: engineRegistry.getOrCreate(matched.id),
+  };
+}
+
+function getBaseUrl(req: Request): string {
+  const proto = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'https';
+  const host = (req.headers['x-forwarded-host'] as string) || req.headers.host || 'localhost:3000';
+  const configuredUrl = process.env.APP_URL?.trim();
+  return configuredUrl && configuredUrl.startsWith('http') ? configuredUrl : `${proto}://${host}`;
+}
+
+app.get('/api/admin/bridge-requests', requireAdmin, (_req: Request, res: Response) => {
+  const users = authManager.listUsers();
+  const requests = users.map((u) => {
+    const bridge = engineRegistry.getBridgeSummaryForUser(u.id);
+    return {
+      ...bridge,
+      displayName: u.displayName,
+      role: u.role,
+      active: u.active,
+    };
+  });
+  // Sort pending requests first, then connected, then admin-root
+  requests.sort((a, b) => {
+    const rank = (r: typeof a) =>
+      r.setupStatus === 'pending' ? 0 : r.connected ? 1 : r.setupStatus === 'configured' ? 2 : 3;
+    const diff = rank(a) - rank(b);
+    if (diff !== 0) return diff;
+    return (b.setupRequestedAt ?? 0) - (a.setupRequestedAt ?? 0);
+  });
+  res.json({ requests });
+});
+
+app.get('/api/admin/users/:id/bridge/token', requireAdmin, (req: Request, res: Response) => {
+  const target = resolveTargetBridgeEngine(String(req.params.id || ''));
+  if (!target) {
+    res.status(404).json({ error: 'User not found.' });
+    return;
+  }
+  const mt5 = target.engine.getMt5Status();
+  res.json({
+    userId: target.engine.userId,
+    displayName: target.displayName,
+    token: target.engine.getMt5Token(),
+    tokenAvailable: target.engine.hasTokenInMemory(),
+    tokenLength: mt5.tokenLength,
+    tokenSource: mt5.tokenSource,
+    rotationGraceUntil: mt5.rotationGraceUntil,
+  });
+});
+
+app.post('/api/admin/users/:id/bridge/rotate-token', requireAdmin, (req: Request, res: Response) => {
+  const target = resolveTargetBridgeEngine(String(req.params.id || ''));
+  if (!target) {
+    res.status(404).json({ error: 'User not found.' });
+    return;
+  }
+  const token = target.engine.rotateMt5Token(10 * 60_000);
+  const mt5 = target.engine.getMt5Status();
+  res.json({
+    userId: target.engine.userId,
+    token,
+    tokenAvailable: true,
+    tokenLength: mt5.tokenLength,
+    tokenSource: mt5.tokenSource,
+    rotationGraceUntil: mt5.rotationGraceUntil,
+    graceWindowMinutes: 10,
+  });
+});
+
+app.post('/api/admin/users/:id/bridge/custom-token', requireAdmin, (req: Request, res: Response) => {
+  try {
+    const target = resolveTargetBridgeEngine(String(req.params.id || ''));
+    if (!target) {
+      res.status(404).json({ error: 'User not found.' });
+      return;
+    }
+    const rawToken = typeof req.body?.token === 'string' ? req.body.token : '';
+    const cleaned = rawToken.replace(/[\r\n\t]/g, '').trim();
+    if (cleaned.length < 12 || cleaned.length > 128) {
+      res.status(400).json({ error: 'Custom X-MT5-Token must be between 12 and 128 characters.' });
+      return;
+    }
+    engineRegistry.assertTokenUniqueForUser(target.engine.userId, cleaned);
+    const token = target.engine.setCustomMt5Token(cleaned, 10 * 60_000);
+    const mt5 = target.engine.getMt5Status();
+    res.json({
+      userId: target.engine.userId,
+      token,
+      tokenAvailable: true,
+      tokenLength: mt5.tokenLength,
+      tokenSource: mt5.tokenSource,
+      rotationGraceUntil: mt5.rotationGraceUntil,
+    });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to save custom token.' });
+  }
+});
+
+app.post('/api/admin/users/:id/bridge/configure', requireAdmin, (req: Request, res: Response) => {
+  try {
+    const target = resolveTargetBridgeEngine(String(req.params.id || ''));
+    if (!target) {
+      res.status(404).json({ error: 'User not found.' });
+      return;
+    }
+    const body = req.body ?? {};
+    if (typeof body.brokerId === 'string' && body.brokerId.trim()) {
+      target.engine.setBrokerConfig({
+        brokerId: body.brokerId.trim(),
+        customName: typeof body.customName === 'string' ? body.customName : undefined,
+        customServer: typeof body.customServer === 'string' ? body.customServer : undefined,
+        symbolSuffix: typeof body.symbolSuffix === 'string' ? body.symbolSuffix : undefined,
+      });
+    }
+    if (typeof body.login === 'string' || typeof body.server === 'string') {
+      const login = typeof body.login === 'string' ? body.login.trim() : '';
+      const server = typeof body.server === 'string' ? body.server.trim() : '';
+      if (login && !/^[a-zA-Z0-9_-]{3,32}$/.test(login)) {
+        res.status(400).json({ error: 'Account login must be 3 to 32 letters or digits.' });
+        return;
+      }
+      target.engine.setExpectedMt5Account({ login, server });
+    }
+    const mt5 = target.engine.markBridgeSetupConfigured(
+      typeof body.adminSetupNote === 'string' ? body.adminSetupNote : undefined
+    );
+    res.json({
+      ok: true,
+      userId: target.engine.userId,
+      bridge: engineRegistry.getBridgeSummaryForUser(target.engine.userId),
+      mt5,
+    });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Could not update bridge configuration.' });
+  }
+});
+
+app.get('/api/admin/users/:id/bridge/ea-script', requireAdmin, (req: Request, res: Response) => {
+  const target = resolveTargetBridgeEngine(String(req.params.id || ''));
+  if (!target) {
+    res.status(404).json({ error: 'User not found.' });
+    return;
+  }
+  const mt5Status = target.engine.getMt5Status();
+  const script = generateMql5BridgeScript(getBaseUrl(req), {
+    brokerName: mt5Status.selectedBrokerName,
+    brokerServer: mt5Status.selectedBrokerServer,
+    symbolSuffix: mt5Status.symbolSuffix,
+  });
+  res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+  res.setHeader('Content-Disposition', 'attachment; filename="VortexDesk_Bridge.mq5"');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'no-store');
+  res.send(script);
 });
 
 // ---------------------------------------------------------------------------
@@ -786,8 +1014,15 @@ app.post('/api/mt5/account', requireAuth, (req: AuthedRequest, res: Response) =>
   res.json({ mt5: status, snapshot: userEngine.getSnapshot() });
 });
 
-app.get('/api/mt5/token', requireAuth, (req: AuthedRequest, res: Response) => {
-  // Returns strictly this signed-in user's own bridge token metadata
+app.post('/api/mt5/request-setup', requireAuth, (req: AuthedRequest, res: Response) => {
+  const userEngine = getUserEngine(req);
+  const note = typeof req.body?.note === 'string' ? req.body.note.slice(0, 200) : undefined;
+  const status = userEngine.requestBridgeSetup(note);
+  res.json({ ok: true, mt5: status, snapshot: userEngine.getSnapshot() });
+});
+
+app.get('/api/mt5/token', requireAdmin, (req: AuthedRequest, res: Response) => {
+  // Raw bridge token credentials are restricted strictly to administrators
   const userEngine = getUserEngine(req);
   const mt5 = userEngine.getMt5Status();
   res.json({
@@ -800,7 +1035,7 @@ app.get('/api/mt5/token', requireAuth, (req: AuthedRequest, res: Response) => {
   });
 });
 
-app.post('/api/mt5/rotate-token', requireAuth, (req: AuthedRequest, res: Response) => {
+app.post('/api/mt5/rotate-token', requireAdmin, (req: AuthedRequest, res: Response) => {
   const userEngine = getUserEngine(req);
   const token = userEngine.rotateMt5Token(10 * 60_000);
   const mt5 = userEngine.getMt5Status();
@@ -816,7 +1051,7 @@ app.post('/api/mt5/rotate-token', requireAuth, (req: AuthedRequest, res: Respons
   });
 });
 
-app.post('/api/mt5/custom-token', requireAuth, (req: AuthedRequest, res: Response) => {
+app.post('/api/mt5/custom-token', requireAdmin, (req: AuthedRequest, res: Response) => {
   try {
     const userEngine = getUserEngine(req);
     const rawToken = typeof req.body?.token === 'string' ? req.body.token : '';
@@ -843,14 +1078,10 @@ app.post('/api/mt5/custom-token', requireAuth, (req: AuthedRequest, res: Respons
   }
 });
 
-app.get('/api/mt5/ea-script', requireAuth, (req: AuthedRequest, res: Response) => {
+app.get('/api/mt5/ea-script', requireAdmin, (req: AuthedRequest, res: Response) => {
   const userEngine = getUserEngine(req);
-  const proto = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'https';
-  const host = (req.headers['x-forwarded-host'] as string) || req.headers.host || 'localhost:3000';
-  const configuredUrl = process.env.APP_URL?.trim();
-  const baseUrl = configuredUrl && configuredUrl.startsWith('http') ? configuredUrl : `${proto}://${host}`;
   const mt5Status = userEngine.getMt5Status();
-  const script = generateMql5BridgeScript(baseUrl, {
+  const script = generateMql5BridgeScript(getBaseUrl(req), {
     brokerName: mt5Status.selectedBrokerName,
     brokerServer: mt5Status.selectedBrokerServer,
     symbolSuffix: mt5Status.symbolSuffix,

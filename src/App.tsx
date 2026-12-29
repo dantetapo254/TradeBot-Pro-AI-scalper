@@ -64,14 +64,52 @@ const NAV_ITEMS: { id: ViewId; label: string; icon: typeof LayoutDashboard; admi
   { id: 'access', label: 'Admin Panel', icon: ShieldCheck, adminOnly: true },
 ];
 
+const VALID_VIEWS: ViewId[] = ['dashboard', 'scanner', 'history', 'strategies', 'mt5', 'access'];
+const VALID_TIMEFRAMES: Timeframe[] = ['15s', '1m', '5m', '15m'];
+
+function readInitialView(): ViewId {
+  try {
+    const hashView = window.location.hash.replace(/^#\/?/, '').trim() as ViewId;
+    if (VALID_VIEWS.includes(hashView)) return hashView;
+    const saved = sessionStorage.getItem('vd_active_view') as ViewId | null;
+    if (saved && VALID_VIEWS.includes(saved)) return saved;
+  } catch {
+    // Ignore storage restrictions
+  }
+  return 'dashboard';
+}
+
+function readInitialSymbol(): string {
+  try {
+    const saved = sessionStorage.getItem('vd_selected_symbol');
+    if (saved && saved.trim()) return saved.trim().toUpperCase();
+  } catch {
+    // Ignore
+  }
+  return 'EURUSD';
+}
+
+function readInitialTimeframe(): Timeframe {
+  try {
+    const saved = sessionStorage.getItem('vd_timeframe') as Timeframe | null;
+    if (saved && VALID_TIMEFRAMES.includes(saved)) return saved;
+  } catch {
+    // Ignore
+  }
+  return '1m';
+}
+
 export default function App() {
-  // Session token held strictly in JS/React memory (never localStorage/sessionStorage)
+  // Session token stays strictly in JS memory when issued; reload restores via HttpOnly cookie (/api/auth/me)
   const [sessionToken, setSessionToken] = useState<string | null>(null);
   const [currentUser, setCurrentUser] = useState<AuthUserSummary | null>(null);
+  const [authChecked, setAuthChecked] = useState(false);
   const tokenRef = useRef<string | null>(null);
   tokenRef.current = sessionToken;
+  const currentUserRef = useRef<AuthUserSummary | null>(null);
+  currentUserRef.current = currentUser;
 
-  const [activeView, setActiveView] = useState<ViewId>('dashboard');
+  const [activeView, setActiveView] = useState<ViewId>(readInitialView);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [darkMode, setDarkMode] = useState<boolean>(() => {
     if (typeof document !== 'undefined') return document.documentElement.classList.contains('dark');
@@ -80,8 +118,8 @@ export default function App() {
 
   const [snapshot, setSnapshot] = useState<BotSnapshot | null>(null);
   const [streamConnected, setStreamConnected] = useState(false);
-  const [selectedSymbol, setSelectedSymbol] = useState('EURUSD');
-  const [timeframe, setTimeframe] = useState<Timeframe>('1m');
+  const [selectedSymbol, setSelectedSymbol] = useState(readInitialSymbol);
+  const [timeframe, setTimeframe] = useState<Timeframe>(readInitialTimeframe);
   const [chart, setChart] = useState<SymbolChartPayload | null>(null);
   const settingsHydratedRef = useRef(false);
 
@@ -233,6 +271,35 @@ export default function App() {
     }
   }, [darkMode]);
 
+  // Persist active route, symbol, and timeframe across reloads
+  useEffect(() => {
+    try {
+      sessionStorage.setItem('vd_active_view', activeView);
+      const nextHash = `#/${activeView}`;
+      if (window.location.hash !== nextHash) {
+        window.history.replaceState(null, '', nextHash);
+      }
+    } catch {
+      // Ignore
+    }
+  }, [activeView]);
+
+  useEffect(() => {
+    try {
+      sessionStorage.setItem('vd_selected_symbol', selectedSymbol);
+    } catch {
+      // Ignore
+    }
+  }, [selectedSymbol]);
+
+  useEffect(() => {
+    try {
+      sessionStorage.setItem('vd_timeframe', timeframe);
+    } catch {
+      // Ignore
+    }
+  }, [timeframe]);
+
   const clearPrivateUiState = useCallback(() => {
     setSnapshot(null);
     setChart(null);
@@ -251,13 +318,15 @@ export default function App() {
 
   const handleLogout = useCallback(() => {
     const tok = tokenRef.current;
-    if (tok) {
-      fetch('/api/auth/logout', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${tok}` },
-      }).catch(() => {});
-    }
+    const headers: Record<string, string> = {};
+    if (tok) headers.Authorization = `Bearer ${tok}`;
+    fetch('/api/auth/logout', {
+      method: 'POST',
+      credentials: 'include',
+      headers,
+    }).catch(() => {});
     tokenRef.current = null;
+    currentUserRef.current = null;
     setSessionToken(null);
     setCurrentUser(null);
     clearPrivateUiState();
@@ -270,8 +339,8 @@ export default function App() {
       if (tokenRef.current) {
         headers.set('Authorization', `Bearer ${tokenRef.current}`);
       }
-      const res = await fetch(input, { ...init, headers });
-      if (res.status === 401 && tokenRef.current) {
+      const res = await fetch(input, { ...init, credentials: 'include', headers });
+      if (res.status === 401 && currentUserRef.current) {
         handleLogout();
       }
       return res;
@@ -279,10 +348,35 @@ export default function App() {
     [handleLogout]
   );
 
+  // Restore session on browser reload via HttpOnly cookie, preserving current page
+  useEffect(() => {
+    let active = true;
+    fetch('/api/auth/me', { credentials: 'include' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (!active || !data?.user) return;
+        const user = data.user as AuthUserSummary;
+        currentUserRef.current = user;
+        setCurrentUser(user);
+        setActiveView((prev) => {
+          if (prev === 'access' && user.role !== 'admin') return 'dashboard';
+          return VALID_VIEWS.includes(prev) ? prev : user.role === 'admin' ? 'access' : 'dashboard';
+        });
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (active) setAuthChecked(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const handleAuthenticated = useCallback(
     (session: AuthSessionPayload, notice?: string) => {
       clearPrivateUiState();
       tokenRef.current = session.sessionToken;
+      currentUserRef.current = session.user;
       setSessionToken(session.sessionToken);
       setCurrentUser(session.user);
       const goAdmin = session.redirectTo === 'admin' || session.user.role === 'admin';
@@ -298,16 +392,20 @@ export default function App() {
     [clearPrivateUiState, pushToast]
   );
 
-  // SSE live market & bot stream (authenticated with active in-memory session token)
+  // SSE live market & bot stream (supports HttpOnly cookie session or Bearer token)
+  const activeUserId = currentUser?.id ?? null;
   useEffect(() => {
-    if (!sessionToken) return;
+    if (!activeUserId) return;
     let es: EventSource | null = null;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
     let disposed = false;
 
     const connect = () => {
-      if (disposed || !tokenRef.current) return;
-      es = new EventSource(`/api/stream?token=${encodeURIComponent(tokenRef.current)}`);
+      if (disposed || !currentUserRef.current) return;
+      const streamUrl = tokenRef.current
+        ? `/api/stream?token=${encodeURIComponent(tokenRef.current)}`
+        : '/api/stream';
+      es = new EventSource(streamUrl, { withCredentials: true });
       es.onopen = () => setStreamConnected(true);
       es.onerror = () => {
         setStreamConnected(false);
@@ -407,11 +505,11 @@ export default function App() {
       if (retryTimer) clearTimeout(retryTimer);
       es?.close();
     };
-  }, [pushToast, sessionToken, apiFetch]);
+  }, [pushToast, activeUserId, apiFetch]);
 
   // Real-time chart polling synchronized with active symbol & timeframe
   const fetchChart = useCallback(async () => {
-    if (!tokenRef.current) return;
+    if (!currentUserRef.current) return;
     try {
       const res = await apiFetch(`/api/chart/${encodeURIComponent(selectedSymbol)}?timeframe=${timeframe}`);
       if (res.ok) {
@@ -423,11 +521,11 @@ export default function App() {
   }, [selectedSymbol, timeframe, apiFetch]);
 
   useEffect(() => {
-    if (!sessionToken) return;
+    if (!activeUserId) return;
     fetchChart();
     const timer = setInterval(fetchChart, 900);
     return () => clearInterval(timer);
-  }, [fetchChart, sessionToken]);
+  }, [fetchChart, activeUserId]);
 
   // API action handlers
   const handleToggleBot = async () => {
@@ -630,8 +728,16 @@ export default function App() {
   const visibleNavItems = NAV_ITEMS.filter((n) => !n.adminOnly || isAdmin);
   const activeNavLabel = visibleNavItems.find((n) => n.id === activeView)?.label ?? 'Trading Desk';
 
-  if (!sessionToken || !currentUser) {
-    return <AuthGate onAuthenticated={handleAuthenticated} />;
+  if (!authChecked) {
+    return (
+      <div className="min-h-screen bg-slate-50 dark:bg-[#070b12] flex items-center justify-center">
+        <Activity className="w-6 h-6 animate-pulse text-sky-500" />
+      </div>
+    );
+  }
+
+  if (!currentUser) {
+    return <AuthGate onAuthenticated={handleAuthenticated} darkMode={darkMode} />;
   }
 
   const SidebarContent = (
@@ -772,7 +878,7 @@ export default function App() {
                 </button>
 
                 {notifOpen && (
-                  <div className="absolute right-0 top-full mt-2 w-80 max-w-[calc(100vw-2rem)] rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f141f] shadow-xl overflow-hidden z-50">
+                  <div className="fixed inset-x-3 top-16 sm:inset-x-auto sm:absolute sm:right-0 sm:top-full sm:mt-2 sm:w-80 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f141f] shadow-2xl overflow-hidden z-50">
                     <div className="px-3.5 py-2.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
                       <span className="text-xs font-semibold text-slate-900 dark:text-white">
                         Alerts &amp; Activity
@@ -898,7 +1004,7 @@ export default function App() {
 
           {/* Single Classic WhatsApp-Style Notification Banner (one at a time) */}
           {notificationsEnabled && activeToast && !notifOpen && (
-            <div className="pointer-events-none absolute top-full left-0 right-0 z-40 px-4 sm:px-6 pt-2.5 flex justify-center sm:justify-end">
+            <div className="pointer-events-none absolute top-full left-0 right-0 z-40 px-3 sm:px-6 pt-2.5 flex justify-center sm:justify-end">
               {(() => {
                 const t = activeToast;
                 const avatarCls =
@@ -981,6 +1087,7 @@ export default function App() {
               onOpenScanner={() => setActiveView('scanner')}
               onOpenMt5={() => setActiveView('mt5')}
               onOpenStrategies={() => setActiveView('strategies')}
+              onSaveSettings={handleSaveSettings}
             />
           ) : activeView === 'scanner' ? (
             <ScannerView
@@ -1008,6 +1115,8 @@ export default function App() {
               onChangeMode={handleChangeMode}
               apiFetch={apiFetch}
               userName={currentUser.displayName}
+              isAdmin={isAdmin}
+              onOpenAdminPanel={() => setActiveView('access')}
             />
           )}
         </main>

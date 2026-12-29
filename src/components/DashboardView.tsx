@@ -18,6 +18,7 @@ import type {
   BotSnapshot,
   BreakoutSignal,
   OrderSide,
+  RiskSettings,
   SymbolChartPayload,
   Timeframe,
 } from '../types/trading';
@@ -47,6 +48,7 @@ interface DashboardViewProps {
   onOpenScanner: () => void;
   onOpenMt5: () => void;
   onOpenStrategies: () => void;
+  onSaveSettings?: (patch: Partial<RiskSettings>) => Promise<void>;
 }
 
 const TIMEFRAMES: Timeframe[] = ['15s', '1m', '5m', '15m'];
@@ -69,9 +71,12 @@ export function DashboardView({
   onOpenScanner,
   onOpenMt5,
   onOpenStrategies,
+  onSaveSettings,
 }: DashboardViewProps) {
   const { account, ticks, positions, signals, riskSettings, equityCurve, mt5 } = snapshot;
   const [lotSize, setLotSize] = useState(() => Number(riskSettings.fixedLotSize || 0.1).toFixed(2));
+  const [maxTradesInput, setMaxTradesInput] = useState(() => String(riskSettings.maxConcurrentTrades || 3));
+  const [savingQuickRisk, setSavingQuickRisk] = useState(false);
   const [customSl, setCustomSl] = useState('');
   const [customTp, setCustomTp] = useState('');
   const [executing, setExecuting] = useState<OrderSide | null>(null);
@@ -79,6 +84,27 @@ export function DashboardView({
   useEffect(() => {
     setLotSize(Number(riskSettings.fixedLotSize || 0.1).toFixed(2));
   }, [riskSettings.fixedLotSize]);
+
+  useEffect(() => {
+    setMaxTradesInput(String(riskSettings.maxConcurrentTrades || 3));
+  }, [riskSettings.maxConcurrentTrades]);
+
+  const handleSaveQuickRisk = async () => {
+    if (!onSaveSettings) return;
+    const lots = Number(lotSize);
+    const maxTrades = Math.max(1, Math.min(50, Math.round(Number(maxTradesInput) || 1)));
+    const patch: Partial<RiskSettings> = { maxConcurrentTrades: maxTrades };
+    if (Number.isFinite(lots) && lots >= 0.001 && lots <= 500) {
+      patch.sizingMode = 'fixed';
+      patch.fixedLotSize = lots;
+    }
+    setSavingQuickRisk(true);
+    try {
+      await onSaveSettings(patch);
+    } finally {
+      setSavingQuickRisk(false);
+    }
+  };
 
   // Indicator toggles
   const [showEma9, setShowEma9] = useState(true);
@@ -185,7 +211,7 @@ export function DashboardView({
                 <span>Equity: {mt5.accountEquity !== null ? formatUsd(mt5.accountEquity) : '—'}</span>
                 <span>Leverage: {mt5.accountLeverage || '—'}</span>
                 <span>
-                  Sizing: {riskSettings.sizingMode === 'fixed' ? `${Number(riskSettings.fixedLotSize).toFixed(2)} lots` : `${riskSettings.riskPerTradePct}% risk`}
+                  Sizing: {riskSettings.sizingMode === 'fixed' ? `${Number(riskSettings.fixedLotSize).toFixed(2)} lots` : `${riskSettings.riskPerTradePct}% risk`} · Max {riskSettings.maxConcurrentTrades} open
                 </span>
               </div>
             </div>
@@ -208,6 +234,22 @@ export function DashboardView({
             </button>
           </div>
         </div>
+
+        {/* Outdated EA Warning Banner */}
+        {mt5.connected && mt5.eaVersion !== '2.50' && (
+          <div className="rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/35 px-4 py-3 text-xs text-amber-900 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2">
+            <span>
+              <strong>Outdated MT5 EA detected ({mt5.eaVersion ? `v${mt5.eaVersion}` : 'pre-v2.50'}):</strong> Compile and attach <strong>VortexDesk_Bridge.mq5 v2.50</strong> to sync live broker quotes &amp; stops levels and fix <em>invalid stops / invalid order</em> rejections.
+            </span>
+            <button
+              type="button"
+              onClick={onOpenMt5}
+              className="font-semibold underline whitespace-nowrap"
+            >
+              Open Bridge
+            </button>
+          </div>
+        )}
 
         {/* User's Auto-Traded Symbol Switcher */}
         <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
@@ -307,7 +349,7 @@ export function DashboardView({
                 </div>
               )}
 
-              <div className="grid grid-cols-3 gap-2 text-xs">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
                 <label className="block">
                   <span className="text-[11px] text-slate-500 block mb-1">Lots</span>
                   <input
@@ -317,6 +359,18 @@ export function DashboardView({
                     step="any"
                     value={lotSize}
                     onChange={(e) => setLotSize(e.target.value)}
+                    className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-2 font-mono tabular-nums text-slate-900 dark:text-white"
+                  />
+                </label>
+                <label className="block">
+                  <span className="text-[11px] text-slate-500 block mb-1">Max Trades</span>
+                  <input
+                    type="number"
+                    min="1"
+                    max="50"
+                    step="1"
+                    value={maxTradesInput}
+                    onChange={(e) => setMaxTradesInput(e.target.value)}
                     className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-2 font-mono tabular-nums text-slate-900 dark:text-white"
                   />
                 </label>
@@ -343,6 +397,16 @@ export function DashboardView({
                   />
                 </label>
               </div>
+              {onSaveSettings && (
+                <button
+                  type="button"
+                  onClick={handleSaveQuickRisk}
+                  disabled={savingQuickRisk}
+                  className="w-full rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 py-1.5 text-[11px] font-semibold text-slate-700 dark:text-slate-200 transition-colors"
+                >
+                  {savingQuickRisk ? 'Saving...' : `Apply Auto Bot Defaults (${lotSize} lots · Max ${maxTradesInput} trades)`}
+                </button>
+              )}
 
               <div className="grid grid-cols-2 gap-2">
                 <button
@@ -655,7 +719,7 @@ export function DashboardView({
               </div>
             )}
 
-            <div className="grid grid-cols-3 gap-2 mb-3">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 mb-2.5">
               <label className="block">
                 <span className="text-[11px] text-slate-500 dark:text-slate-400 block mb-1">Lots</span>
                 <input
@@ -665,6 +729,18 @@ export function DashboardView({
                   step="any"
                   value={lotSize}
                   onChange={(e) => setLotSize(e.target.value)}
+                  className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1.5 text-xs font-mono tabular-nums text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-sky-500"
+                />
+              </label>
+              <label className="block">
+                <span className="text-[11px] text-slate-500 dark:text-slate-400 block mb-1">Max Trades</span>
+                <input
+                  type="number"
+                  min="1"
+                  max="50"
+                  step="1"
+                  value={maxTradesInput}
+                  onChange={(e) => setMaxTradesInput(e.target.value)}
                   className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1.5 text-xs font-mono tabular-nums text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-sky-500"
                 />
               </label>
@@ -691,6 +767,16 @@ export function DashboardView({
                 />
               </label>
             </div>
+            {onSaveSettings && (
+              <button
+                type="button"
+                onClick={handleSaveQuickRisk}
+                disabled={savingQuickRisk}
+                className="w-full mb-3 rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 py-1.5 text-[11px] font-semibold text-slate-700 dark:text-slate-200 transition-colors"
+              >
+                {savingQuickRisk ? 'Saving...' : `Save Defaults (${lotSize} lots · Max ${maxTradesInput} trades)`}
+              </button>
+            )}
 
             <div className="grid grid-cols-2 gap-2">
               <button
