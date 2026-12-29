@@ -3,6 +3,8 @@ export type Timeframe = '15s' | '1m' | '5m' | '15m';
 export type OrderSide = 'BUY' | 'SELL';
 
 export type StrategyId =
+  | 'auto_adaptive'
+  | 'smart_money_concepts'
   | 'bidirectional_adaptive'
   | 'multi_confluence'
   | 'ema_pullback'
@@ -64,6 +66,37 @@ export interface IndicatorSnapshot {
   macdHist: number;
   volumeRatio: number; // current volume vs 20-bar avg
   trendBias: 'Strong Bullish' | 'Bullish' | 'Neutral' | 'Bearish' | 'Strong Bearish';
+  smc?: SmcSnapshot;
+}
+
+export interface SmcSnapshot {
+  bias: 'Bullish' | 'Bearish' | 'Ranging';
+  structureEvent: 'BOS Bull' | 'BOS Bear' | 'CHoCH Bull' | 'CHoCH Bear' | 'None';
+  liquiditySweep: 'SSL Swept' | 'BSL Swept' | 'None';
+  orderBlock: {
+    type: 'bullish' | 'bearish';
+    high: number;
+    low: number;
+  } | null;
+  fairValueGap: {
+    type: 'bullish' | 'bearish';
+    top: number;
+    bottom: number;
+  } | null;
+  zone: 'Discount' | 'Equilibrium' | 'Premium';
+  rangeHigh: number;
+  rangeLow: number;
+  equilibrium: number;
+}
+
+export interface StrategyDecision {
+  symbol: string;
+  selectedStrategy: StrategyId;
+  strategyLabel: string;
+  regime: string;
+  reason: string;
+  confidence: number;
+  decidedAt: number;
 }
 
 export interface LiveTick {
@@ -159,7 +192,11 @@ export interface RiskSettings {
   breakEvenEnabled: boolean;
   breakEvenTriggerR: number; // move SL to entry at +0.7R
   maxConcurrentTrades: number;
+  lossGuardEnabled: boolean;
   maxDailyLossUsd: number;
+  maxConsecutiveLosses: number;
+  maxDrawdownPct: number;
+  autoFlattenOnLossLimit: boolean;
   dailyProfitTargetUsd: number;
   maxSpreadMultiplier: number; // max allowed spread vs baseline
   minConfidence: number; // 55-95
@@ -170,6 +207,9 @@ export interface RiskSettings {
   quickProfitEnabled: boolean;
   quickProfitUsd: number;
   fastCycleEnabled: boolean;
+  collectiveProfitEnabled: boolean;
+  collectiveProfitTargetUsd: number;
+  collectiveReopenOnClose: boolean;
   watchedSymbols: string[];
 }
 
@@ -295,6 +335,16 @@ export interface AccountSnapshot {
   maxDrawdownUsd: number;
   avgExecutionLatencyMs: number;
   botRunning: boolean;
+  botPaused: boolean;
+  sessionStartedAt: number;
+  marginUsed: number;
+  freeMargin: number;
+  marginLevelPct: number;
+  consecutiveLosses: number;
+  maxConsecutiveLossesHit: number;
+  lastActionText: string | null;
+  lastActionLatencyMs: number | null;
+  activeStrategyDecision: StrategyDecision | null;
   circuitBreakerTripped: boolean;
   circuitBreakerReason: string | null;
   executionMode: ExecutionMode;

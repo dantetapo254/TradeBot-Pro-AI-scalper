@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Check, Loader2, Play, Plus, Zap } from 'lucide-react';
+import { Check, Loader2, Play, Plus, ShieldAlert, Zap } from 'lucide-react';
 import { INSTRUMENTS, STRATEGIES } from '../lib/instruments';
 import { formatUsd } from '../lib/format';
 import { EquityCurveChart } from './EquityCurveChart';
@@ -24,9 +24,11 @@ interface StrategiesRiskViewProps {
   apiFetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 }
 
-const LOT_PRESETS = [0.01, 0.05, 0.1, 0.25, 0.5, 1.0];
+const LOT_PRESETS = [0.01, 0.02, 0.05, 0.09, 0.1, 0.25, 0.5, 1.0];
 const RISK_PCT_PRESETS = [0.25, 0.5, 1.0, 2.0];
 const QUICK_PROFIT_PRESETS = [2, 5, 8, 15, 25];
+const MAX_LOSS_PRESETS = [50, 100, 250, 500, 1000];
+const STREAK_PRESETS = [2, 3, 4, 5];
 const ASSET_FILTERS: ('All' | AssetCategory)[] = [
   'All',
   'Forex',
@@ -39,6 +41,7 @@ const ASSET_FILTERS: ('All' | AssetCategory)[] = [
 
 type NumericFieldKey =
   | 'quickProfitUsd'
+  | 'collectiveProfitTargetUsd'
   | 'accountBalance'
   | 'fixedLotSize'
   | 'riskPerTradePct'
@@ -48,6 +51,9 @@ type NumericFieldKey =
   | 'breakEvenTriggerR'
   | 'trailingActivationR'
   | 'trailingStepAtr'
+  | 'maxDailyLossUsd'
+  | 'maxConsecutiveLosses'
+  | 'maxDrawdownPct'
   | 'dailyProfitTargetUsd'
   | 'minConfidence'
   | 'cooldownSec'
@@ -56,6 +62,7 @@ type NumericFieldKey =
 function toNumericStrings(rs: RiskSettings): Record<NumericFieldKey, string> {
   return {
     quickProfitUsd: String(rs.quickProfitUsd ?? ''),
+    collectiveProfitTargetUsd: String(rs.collectiveProfitTargetUsd ?? 5),
     accountBalance: String(rs.accountBalance ?? ''),
     fixedLotSize: String(rs.fixedLotSize ?? ''),
     riskPerTradePct: String(rs.riskPerTradePct ?? ''),
@@ -65,6 +72,9 @@ function toNumericStrings(rs: RiskSettings): Record<NumericFieldKey, string> {
     breakEvenTriggerR: String(rs.breakEvenTriggerR ?? ''),
     trailingActivationR: String(rs.trailingActivationR ?? ''),
     trailingStepAtr: String(rs.trailingStepAtr ?? ''),
+    maxDailyLossUsd: String(rs.maxDailyLossUsd ?? 250),
+    maxConsecutiveLosses: String(rs.maxConsecutiveLosses ?? 3),
+    maxDrawdownPct: String(rs.maxDrawdownPct ?? 5),
     dailyProfitTargetUsd: String(rs.dailyProfitTargetUsd ?? ''),
     minConfidence: String(rs.minConfidence ?? ''),
     cooldownSec: String(rs.cooldownSec ?? ''),
@@ -134,6 +144,14 @@ export function StrategiesRiskView({
       const payload: RiskSettings = {
         ...draft,
         quickProfitUsd: clampOrFallback(numInputs.quickProfitUsd, draft.quickProfitUsd, 0.01, 1_000_000),
+        collectiveProfitEnabled: Boolean(draft.collectiveProfitEnabled),
+        collectiveProfitTargetUsd: clampOrFallback(
+          numInputs.collectiveProfitTargetUsd,
+          draft.collectiveProfitTargetUsd ?? 5,
+          0.1,
+          1_000_000
+        ),
+        collectiveReopenOnClose: Boolean(draft.collectiveReopenOnClose),
         accountBalance: clampOrFallback(numInputs.accountBalance, draft.accountBalance, 1, 100_000_000),
         fixedLotSize: clampOrFallback(numInputs.fixedLotSize, draft.fixedLotSize, 0.001, 500),
         riskPerTradePct: clampOrFallback(numInputs.riskPerTradePct, draft.riskPerTradePct, 0.01, 100),
@@ -143,7 +161,11 @@ export function StrategiesRiskView({
         breakEvenTriggerR: clampOrFallback(numInputs.breakEvenTriggerR, draft.breakEvenTriggerR, 0.05, 20),
         trailingActivationR: clampOrFallback(numInputs.trailingActivationR, draft.trailingActivationR, 0.05, 20),
         trailingStepAtr: clampOrFallback(numInputs.trailingStepAtr, draft.trailingStepAtr, 0.05, 20),
-        maxDailyLossUsd: 0,
+        lossGuardEnabled: Boolean(draft.lossGuardEnabled),
+        maxDailyLossUsd: clampOrFallback(numInputs.maxDailyLossUsd, draft.maxDailyLossUsd, 0, 10_000_000),
+        maxConsecutiveLosses: clampOrFallback(numInputs.maxConsecutiveLosses, draft.maxConsecutiveLosses, 0, 100, true),
+        maxDrawdownPct: clampOrFallback(numInputs.maxDrawdownPct, draft.maxDrawdownPct, 0, 100),
+        autoFlattenOnLossLimit: Boolean(draft.autoFlattenOnLossLimit),
         dailyProfitTargetUsd: clampOrFallback(numInputs.dailyProfitTargetUsd, draft.dailyProfitTargetUsd, 0, 10_000_000),
         minConfidence: clampOrFallback(numInputs.minConfidence, draft.minConfidence, 1, 100),
         cooldownSec: clampOrFallback(numInputs.cooldownSec, draft.cooldownSec, 0, 86_400),
@@ -301,6 +323,206 @@ export function StrategiesRiskView({
               className="w-4 h-4 accent-emerald-600"
             />
           </label>
+        </div>
+
+        {/* Collective Profit Basket Close-All & Re-Open */}
+        <div className="pt-3.5 border-t border-slate-100 dark:border-slate-800 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h4 className="text-xs font-bold text-slate-900 dark:text-white">
+                Collective Profit Target (Close All &amp; Open New Trades)
+              </h4>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                When the combined floating profit of all open trades reaches this amount (e.g. $5), close every open position and automatically open fresh ones.
+              </p>
+            </div>
+            <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={Boolean(draft.collectiveProfitEnabled)}
+                onChange={(e) => setDraft((p) => ({ ...p, collectiveProfitEnabled: e.target.checked }))}
+                className="w-4 h-4 accent-emerald-600"
+              />
+              {draft.collectiveProfitEnabled ? 'Active' : 'Off'}
+            </label>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end text-xs">
+            <label className="sm:col-span-4 block">
+              <span className="text-slate-600 dark:text-slate-400 block mb-1">Combined Profit Target ($)</span>
+              <input
+                type="number"
+                min="0.1"
+                max="1000000"
+                step="any"
+                disabled={!draft.collectiveProfitEnabled}
+                value={numInputs.collectiveProfitTargetUsd}
+                onChange={(e) => setNumField('collectiveProfitTargetUsd', e.target.value)}
+                className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono tabular-nums text-slate-900 dark:text-white disabled:opacity-50"
+              />
+            </label>
+            <div className="sm:col-span-5 flex flex-wrap gap-1.5">
+              {[2, 5, 10, 25, 50].map((amt) => (
+                <button
+                  key={amt}
+                  type="button"
+                  disabled={!draft.collectiveProfitEnabled}
+                  onClick={() => {
+                    setDraft((p) => ({ ...p, collectiveProfitEnabled: true, collectiveProfitTargetUsd: amt }));
+                    setNumInputs((p) => ({ ...p, collectiveProfitTargetUsd: String(amt) }));
+                  }}
+                  className={`px-2.5 py-2 rounded text-[11px] font-mono border transition-colors disabled:opacity-50 ${
+                    Number(numInputs.collectiveProfitTargetUsd) === amt && draft.collectiveProfitEnabled
+                      ? 'border-emerald-500 bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300'
+                      : 'border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400'
+                  }`}
+                >
+                  +${amt}
+                </button>
+              ))}
+            </div>
+            <label className="sm:col-span-3 flex items-center justify-between gap-2 rounded border border-slate-200 dark:border-slate-700 px-3 py-2 cursor-pointer">
+              <span className="text-slate-700 dark:text-slate-300 font-medium">Open New Trades</span>
+              <input
+                type="checkbox"
+                disabled={!draft.collectiveProfitEnabled}
+                checked={Boolean(draft.collectiveReopenOnClose)}
+                onChange={(e) => setDraft((p) => ({ ...p, collectiveReopenOnClose: e.target.checked }))}
+                className="w-4 h-4 accent-emerald-600"
+              />
+            </label>
+          </div>
+        </div>
+      </div>
+
+      {/* Prolonged-Loss Protection & Session Terminator Card */}
+      <div className="rounded-3xl border border-rose-200/80 dark:border-rose-900/60 bg-white dark:bg-[#0f141f] p-5 space-y-4 shadow-sm">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <ShieldAlert className="w-5 h-5 mt-0.5 text-[#dc2626] dark:text-rose-400 shrink-0" />
+            <div>
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                Prolonged-Loss Protection (Auto-Terminate Session)
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Choose exactly how much loss or losing streak terminates the bot session to minimize drawdowns.
+              </p>
+            </div>
+          </div>
+          <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-800 dark:text-slate-200 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={Boolean(draft.lossGuardEnabled)}
+              onChange={(e) => setDraft((p) => ({ ...p, lossGuardEnabled: e.target.checked }))}
+              className="w-4 h-4 accent-[#dc2626]"
+            />
+            {draft.lossGuardEnabled ? 'Guard Active' : 'Disabled'}
+          </label>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs">
+          <div className="space-y-2">
+            <label className="block">
+              <span className="text-slate-600 dark:text-slate-400 block mb-1">
+                Max Session Loss ($) <span className="text-slate-400">(0 = off)</span>
+              </span>
+              <input
+                type="number"
+                min="0"
+                max="10000000"
+                step="10"
+                disabled={!draft.lossGuardEnabled}
+                value={numInputs.maxDailyLossUsd}
+                onChange={(e) => setNumField('maxDailyLossUsd', e.target.value)}
+                className="w-full rounded-xl border border-[#dcd7ce] dark:border-slate-700 bg-[#f9f7f3] dark:bg-slate-900 px-3 py-2 font-mono tabular-nums text-slate-900 dark:text-white disabled:opacity-50"
+              />
+            </label>
+            <div className="flex flex-wrap gap-1.5">
+              {MAX_LOSS_PRESETS.map((amt) => (
+                <button
+                  key={amt}
+                  type="button"
+                  disabled={!draft.lossGuardEnabled}
+                  onClick={() => {
+                    setDraft((p) => ({ ...p, maxDailyLossUsd: amt }));
+                    setNumInputs((p) => ({ ...p, maxDailyLossUsd: String(amt) }));
+                  }}
+                  className={`px-2 py-1 rounded-lg text-[11px] font-mono border transition-colors ${
+                    Number(numInputs.maxDailyLossUsd) === amt && draft.lossGuardEnabled
+                      ? 'border-rose-500 bg-rose-50 text-rose-700 dark:bg-rose-950/40 dark:text-rose-300'
+                      : 'border-[#e0dbd2] dark:border-slate-700 text-slate-500 dark:text-slate-400'
+                  }`}
+                >
+                  ${amt}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="space-y-2">
+            <label className="block">
+              <span className="text-slate-600 dark:text-slate-400 block mb-1">
+                Max Consecutive Losses <span className="text-slate-400">(0 = off)</span>
+              </span>
+              <input
+                type="number"
+                min="0"
+                max="100"
+                step="1"
+                disabled={!draft.lossGuardEnabled}
+                value={numInputs.maxConsecutiveLosses}
+                onChange={(e) => setNumField('maxConsecutiveLosses', e.target.value)}
+                className="w-full rounded-xl border border-[#dcd7ce] dark:border-slate-700 bg-[#f9f7f3] dark:bg-slate-900 px-3 py-2 font-mono tabular-nums text-slate-900 dark:text-white disabled:opacity-50"
+              />
+            </label>
+            <div className="flex flex-wrap gap-1.5">
+              {STREAK_PRESETS.map((cnt) => (
+                <button
+                  key={cnt}
+                  type="button"
+                  disabled={!draft.lossGuardEnabled}
+                  onClick={() => {
+                    setDraft((p) => ({ ...p, maxConsecutiveLosses: cnt }));
+                    setNumInputs((p) => ({ ...p, maxConsecutiveLosses: String(cnt) }));
+                  }}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-mono border transition-colors ${
+                    Number(numInputs.maxConsecutiveLosses) === cnt && draft.lossGuardEnabled
+                      ? 'border-rose-500 bg-rose-50 text-rose-700 dark:bg-rose-950/40 dark:text-rose-300'
+                      : 'border-[#e0dbd2] dark:border-slate-700 text-slate-500 dark:text-slate-400'
+                  }`}
+                >
+                  {cnt} losses
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="space-y-2">
+            <label className="block">
+              <span className="text-slate-600 dark:text-slate-400 block mb-1">
+                Max Drawdown (%) <span className="text-slate-400">(0 = off)</span>
+              </span>
+              <input
+                type="number"
+                min="0"
+                max="100"
+                step="0.5"
+                disabled={!draft.lossGuardEnabled}
+                value={numInputs.maxDrawdownPct}
+                onChange={(e) => setNumField('maxDrawdownPct', e.target.value)}
+                className="w-full rounded-xl border border-[#dcd7ce] dark:border-slate-700 bg-[#f9f7f3] dark:bg-slate-900 px-3 py-2 font-mono tabular-nums text-slate-900 dark:text-white disabled:opacity-50"
+              />
+            </label>
+            <label className="flex items-center justify-between gap-2 rounded-xl border border-[#e0dbd2] dark:border-slate-700 px-3 py-1.5 cursor-pointer">
+              <span className="text-slate-700 dark:text-slate-300 font-medium">Close open trades on stop</span>
+              <input
+                type="checkbox"
+                disabled={!draft.lossGuardEnabled}
+                checked={Boolean(draft.autoFlattenOnLossLimit)}
+                onChange={(e) => setDraft((p) => ({ ...p, autoFlattenOnLossLimit: e.target.checked }))}
+                className="w-4 h-4 accent-[#dc2626]"
+              />
+            </label>
+          </div>
         </div>
       </div>
 

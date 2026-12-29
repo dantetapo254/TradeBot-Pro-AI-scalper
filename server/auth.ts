@@ -70,6 +70,7 @@ export interface ActiveSession {
   deviceLabel: string | null;
   deviceBound: boolean;
   expiresAt: number;
+  lastActiveAt: number;
 }
 
 interface PendingChallenge {
@@ -85,6 +86,7 @@ interface PendingChallenge {
 }
 
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+export const SESSION_INACTIVITY_MS = 30 * 60 * 1000; // 30 minutes idle timeout
 const CHALLENGE_TTL_MS = 2 * 60 * 1000;
 const DATA_DIR = path.resolve(process.cwd(), '.data');
 const STORE_PATH = path.resolve(DATA_DIR, 'auth-store.json');
@@ -174,7 +176,10 @@ export class AuthManager {
             typeof s.expiresAt === 'number' &&
             s.expiresAt > now
           ) {
-            this.sessions.set(s.tokenHashHex, s);
+            const lastActive = typeof s.lastActiveAt === 'number' ? s.lastActiveAt : now;
+            if (now - lastActive < SESSION_INACTIVITY_MS) {
+              this.sessions.set(s.tokenHashHex, { ...s, lastActiveAt: lastActive });
+            }
           }
         }
       }
@@ -208,7 +213,7 @@ export class AuthManager {
     const now = Date.now();
     let sessionsChanged = false;
     for (const [k, v] of this.sessions.entries()) {
-      if (v.expiresAt <= now) {
+      if (v.expiresAt <= now || now - (v.lastActiveAt ?? 0) >= SESSION_INACTIVITY_MS) {
         this.sessions.delete(k);
         sessionsChanged = true;
       }
@@ -232,7 +237,8 @@ export class AuthManager {
     this.cleanupExpired();
     const sessionToken = crypto.randomBytes(32).toString('base64url');
     const tokenHashHex = sha256Hex(sessionToken);
-    const expiresAt = Date.now() + SESSION_TTL_MS;
+    const now = Date.now();
+    const expiresAt = now + SESSION_TTL_MS;
     const session: ActiveSession = {
       tokenHashHex,
       userId: params.userId,
@@ -242,6 +248,7 @@ export class AuthManager {
       deviceLabel: params.deviceLabel,
       deviceBound: params.deviceBound,
       expiresAt,
+      lastActiveAt: now,
     };
     this.sessions.set(tokenHashHex, session);
     this.persistSessions();
@@ -285,8 +292,10 @@ export class AuthManager {
     const candidateHash = sha256Hex(trimmed);
     const now = Date.now();
     for (const [storedHash, session] of this.sessions.entries()) {
-      if (session.expiresAt <= now) {
+      if (session.expiresAt <= now || now - (session.lastActiveAt ?? 0) >= SESSION_INACTIVITY_MS) {
         this.sessions.delete(storedHash);
+        this.persistSessions();
+        if (timingSafeHexEqual(candidateHash, storedHash)) return null;
         continue;
       }
       if (timingSafeHexEqual(candidateHash, storedHash)) {
@@ -311,6 +320,18 @@ export class AuthManager {
       }
     }
     return null;
+  }
+
+  public touchSession(rawToken: string | undefined): ActiveSession | null {
+    const session = this.verifySession(rawToken);
+    if (!session) return null;
+    const now = Date.now();
+    const shouldPersist = now - (session.lastActiveAt ?? 0) >= 60_000;
+    session.lastActiveAt = now;
+    if (shouldPersist) {
+      this.persistSessions();
+    }
+    return session;
   }
 
   public revokeSession(rawToken: string | undefined): void {

@@ -3,23 +3,24 @@ import {
   Activity,
   Bell,
   BellOff,
-  Cable,
+  CandlestickChart as ChartIcon,
   CheckCheck,
-  History,
-  LayoutDashboard,
+  CreditCard,
+  FileText,
   LogOut,
   Menu,
-  Moon,
+  Palette,
   Play,
   Radar,
+  RefreshCw,
   ShieldCheck,
   SlidersHorizontal,
   Square,
-  Sun,
   Volume2,
   VolumeX,
   X,
 } from 'lucide-react';
+import { BotControlView } from './components/BotControlView';
 import { DashboardView } from './components/DashboardView';
 import { ScannerView } from './components/ScannerView';
 import { HistoryView } from './components/HistoryView';
@@ -30,6 +31,13 @@ import { AuthGate } from './components/AuthGate';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { formatUsd, playDeskTone, sendBrowserNotification } from './lib/format';
+import {
+  APP_THEMES,
+  THEME_MAP,
+  applyThemeToDocument,
+  normalizeThemeId,
+  type AppThemeId,
+} from './lib/themes';
 import type { AuthSessionPayload, AuthUserSummary } from './types/auth';
 import type {
   AiAnalysisResponse,
@@ -45,7 +53,7 @@ import type {
   Timeframe,
 } from './types/trading';
 
-type ViewId = 'dashboard' | 'scanner' | 'history' | 'strategies' | 'mt5' | 'access';
+type ViewId = 'dashboard' | 'charts' | 'scanner' | 'history' | 'strategies' | 'mt5' | 'access';
 
 interface ToastItem {
   id: string;
@@ -55,16 +63,24 @@ interface ToastItem {
   createdAt: number;
 }
 
-const NAV_ITEMS: { id: ViewId; label: string; icon: typeof LayoutDashboard; adminOnly?: boolean }[] = [
-  { id: 'dashboard', label: 'Trading Desk', icon: LayoutDashboard },
-  { id: 'scanner', label: 'Signal Scanner', icon: Radar },
-  { id: 'history', label: 'Trade History', icon: History },
-  { id: 'strategies', label: 'Strategies & Risk', icon: SlidersHorizontal },
-  { id: 'mt5', label: 'MT5 Bridge', icon: Cable },
-  { id: 'access', label: 'Admin Panel', icon: ShieldCheck, adminOnly: true },
+const NAV_ITEMS: { id: ViewId; label: string; subtitle?: string; icon: typeof Activity; adminOnly?: boolean }[] = [
+  { id: 'dashboard', label: 'Bot', subtitle: 'Automated Scalping & MT5 Positions', icon: Activity },
+  { id: 'charts', label: 'Trade', subtitle: 'Charts, Indicators & AI Analysis', icon: ChartIcon },
+  { id: 'mt5', label: 'Account', subtitle: 'Broker & MT5 Terminal Bridge', icon: CreditCard },
+  { id: 'history', label: 'Journal', subtitle: 'PnL Ledger & Equity Curve', icon: FileText },
+  { id: 'strategies', label: 'Bot Config', subtitle: 'Strategies, Lots & Loss Limits', icon: SlidersHorizontal },
+  { id: 'scanner', label: 'Scanner', subtitle: 'Live Breakout Signals', icon: Radar },
+  { id: 'access', label: 'Admin', subtitle: 'Keys & User Access Control', icon: ShieldCheck, adminOnly: true },
 ];
 
-const VALID_VIEWS: ViewId[] = ['dashboard', 'scanner', 'history', 'strategies', 'mt5', 'access'];
+const BOTTOM_TABS: { id: ViewId; label: string; icon: typeof Activity }[] = [
+  { id: 'dashboard', label: 'Bot', icon: Activity },
+  { id: 'charts', label: 'Trade', icon: ChartIcon },
+  { id: 'mt5', label: 'Account', icon: CreditCard },
+  { id: 'history', label: 'Journal', icon: FileText },
+];
+
+const VALID_VIEWS: ViewId[] = ['dashboard', 'charts', 'scanner', 'history', 'strategies', 'mt5', 'access'];
 const VALID_TIMEFRAMES: Timeframe[] = ['15s', '1m', '5m', '15m'];
 
 function readInitialView(): ViewId {
@@ -111,10 +127,17 @@ export default function App() {
 
   const [activeView, setActiveView] = useState<ViewId>(readInitialView);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [darkMode, setDarkMode] = useState<boolean>(() => {
-    if (typeof document !== 'undefined') return document.documentElement.classList.contains('dark');
-    return true;
+  const [themeMenuOpen, setThemeMenuOpen] = useState(false);
+  const themeMenuRef = useRef<HTMLDivElement | null>(null);
+  const [sessionNotice, setSessionNotice] = useState<string | null>(null);
+  const [themeId, setThemeId] = useState<AppThemeId>(() => {
+    try {
+      return normalizeThemeId(localStorage.getItem('vortexdesk_theme'));
+    } catch {
+      return 'stone';
+    }
   });
+  const darkMode = THEME_MAP[themeId]?.isDark ?? false;
 
   const [snapshot, setSnapshot] = useState<BotSnapshot | null>(null);
   const [streamConnected, setStreamConnected] = useState(false);
@@ -261,15 +284,33 @@ export default function App() {
     };
   }, [notifOpen]);
 
-  // Theme sync
   useEffect(() => {
-    document.documentElement.classList.toggle('dark', darkMode);
+    if (!themeMenuOpen) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (themeMenuRef.current && !themeMenuRef.current.contains(e.target as Node)) {
+        setThemeMenuOpen(false);
+      }
+    };
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setThemeMenuOpen(false);
+    };
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('keydown', handleEsc);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('keydown', handleEsc);
+    };
+  }, [themeMenuOpen]);
+
+  // Multi-theme sync
+  useEffect(() => {
+    applyThemeToDocument(themeId);
     try {
-      localStorage.setItem('vortexdesk_theme', darkMode ? 'dark' : 'light');
+      localStorage.setItem('vortexdesk_theme', themeId);
     } catch {
       // Ignore storage restrictions
     }
-  }, [darkMode]);
+  }, [themeId]);
 
   // Persist active route, symbol, and timeframe across reloads
   useEffect(() => {
@@ -316,22 +357,34 @@ export default function App() {
     settingsHydratedRef.current = false;
   }, []);
 
-  const handleLogout = useCallback(() => {
-    const tok = tokenRef.current;
-    const headers: Record<string, string> = {};
-    if (tok) headers.Authorization = `Bearer ${tok}`;
-    fetch('/api/auth/logout', {
-      method: 'POST',
-      credentials: 'include',
-      headers,
-    }).catch(() => {});
-    tokenRef.current = null;
-    currentUserRef.current = null;
-    setSessionToken(null);
-    setCurrentUser(null);
-    clearPrivateUiState();
-    setActiveView('dashboard');
-  }, [clearPrivateUiState]);
+  const INACTIVITY_LIMIT_MS = 30 * 60 * 1000;
+  const LAST_ACTIVE_KEY = 'vd_last_active_at';
+
+  const handleLogout = useCallback(
+    (reasonMessage?: string) => {
+      const tok = tokenRef.current;
+      const headers: Record<string, string> = {};
+      if (tok) headers.Authorization = `Bearer ${tok}`;
+      fetch('/api/auth/logout', {
+        method: 'POST',
+        credentials: 'include',
+        headers,
+      }).catch(() => {});
+      try {
+        localStorage.removeItem(LAST_ACTIVE_KEY);
+      } catch {
+        // Ignore storage restrictions
+      }
+      tokenRef.current = null;
+      currentUserRef.current = null;
+      setSessionToken(null);
+      setCurrentUser(null);
+      setSessionNotice(reasonMessage ?? null);
+      clearPrivateUiState();
+      setActiveView('dashboard');
+    },
+    [clearPrivateUiState]
+  );
 
   const apiFetch = useCallback(
     async (input: RequestInfo | URL, init: RequestInit = {}) => {
@@ -341,16 +394,43 @@ export default function App() {
       }
       const res = await fetch(input, { ...init, credentials: 'include', headers });
       if (res.status === 401 && currentUserRef.current) {
-        handleLogout();
+        handleLogout('Your session expired due to inactivity. Please sign in again.');
       }
       return res;
     },
     [handleLogout]
   );
 
-  // Restore session on browser reload via HttpOnly cookie, preserving current page
+  // Restore session on browser reload via HttpOnly cookie ONLY if not idle >= 30 minutes
   useEffect(() => {
     let active = true;
+    let expiredLocally = false;
+    try {
+      const raw = localStorage.getItem(LAST_ACTIVE_KEY);
+      const lastActive = raw ? Number(raw) : NaN;
+      if (Number.isFinite(lastActive) && Date.now() - lastActive >= INACTIVITY_LIMIT_MS) {
+        expiredLocally = true;
+      }
+    } catch {
+      // Ignore storage errors
+    }
+
+    if (expiredLocally) {
+      fetch('/api/auth/logout', { method: 'POST', credentials: 'include' }).catch(() => {});
+      try {
+        localStorage.removeItem(LAST_ACTIVE_KEY);
+      } catch {
+        // Ignore
+      }
+      if (active) {
+        setSessionNotice('Signed out after 30 minutes of inactivity. Please sign in again.');
+        setAuthChecked(true);
+      }
+      return () => {
+        active = false;
+      };
+    }
+
     fetch('/api/auth/me', { credentials: 'include' })
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
@@ -358,6 +438,11 @@ export default function App() {
         const user = data.user as AuthUserSummary;
         currentUserRef.current = user;
         setCurrentUser(user);
+        try {
+          localStorage.setItem(LAST_ACTIVE_KEY, String(Date.now()));
+        } catch {
+          // Ignore
+        }
         setActiveView((prev) => {
           if (prev === 'access' && user.role !== 'admin') return 'dashboard';
           return VALID_VIEWS.includes(prev) ? prev : user.role === 'admin' ? 'access' : 'dashboard';
@@ -370,11 +455,88 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [INACTIVITY_LIMIT_MS]);
+
+  // Enforce 30-minute inactivity timeout while active or when returning to the app
+  const activeSessionUserId = currentUser?.id ?? null;
+  useEffect(() => {
+    if (!activeSessionUserId) return;
+    let lastPingAt = 0;
+
+    const recordActivity = () => {
+      const now = Date.now();
+      try {
+        const raw = localStorage.getItem(LAST_ACTIVE_KEY);
+        const prev = raw ? Number(raw) : now;
+        if (Number.isFinite(prev) && now - prev >= INACTIVITY_LIMIT_MS) {
+          handleLogout('Signed out after 30 minutes of inactivity. Please sign in again.');
+          return;
+        }
+        localStorage.setItem(LAST_ACTIVE_KEY, String(now));
+      } catch {
+        // Ignore
+      }
+      if (now - lastPingAt >= 60_000) {
+        lastPingAt = now;
+        const headers: Record<string, string> = {};
+        if (tokenRef.current) headers.Authorization = `Bearer ${tokenRef.current}`;
+        fetch('/api/auth/activity', {
+          method: 'POST',
+          credentials: 'include',
+          headers,
+        })
+          .then((r) => {
+            if (r.status === 401 && currentUserRef.current) {
+              handleLogout('Signed out after 30 minutes of inactivity. Please sign in again.');
+            }
+          })
+          .catch(() => {});
+      }
+    };
+
+    const checkIdle = () => {
+      try {
+        const raw = localStorage.getItem(LAST_ACTIVE_KEY);
+        const last = raw ? Number(raw) : NaN;
+        if (Number.isFinite(last) && Date.now() - last >= INACTIVITY_LIMIT_MS) {
+          handleLogout('Signed out after 30 minutes of inactivity. Please sign in again.');
+        }
+      } catch {
+        // Ignore
+      }
+    };
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        checkIdle();
+      }
+    };
+
+    const events: (keyof WindowEventMap)[] = ['pointerdown', 'keydown', 'mousemove', 'touchstart', 'scroll'];
+    for (const ev of events) {
+      window.addEventListener(ev, recordActivity, { passive: true });
+    }
+    document.addEventListener('visibilitychange', onVisibility);
+    const intervalId = setInterval(checkIdle, 15_000);
+
+    return () => {
+      for (const ev of events) {
+        window.removeEventListener(ev, recordActivity);
+      }
+      document.removeEventListener('visibilitychange', onVisibility);
+      clearInterval(intervalId);
+    };
+  }, [activeSessionUserId, handleLogout, INACTIVITY_LIMIT_MS]);
 
   const handleAuthenticated = useCallback(
     (session: AuthSessionPayload, notice?: string) => {
       clearPrivateUiState();
+      setSessionNotice(null);
+      try {
+        localStorage.setItem(LAST_ACTIVE_KEY, String(Date.now()));
+      } catch {
+        // Ignore
+      }
       tokenRef.current = session.sessionToken;
       currentUserRef.current = session.user;
       setSessionToken(session.sessionToken);
@@ -544,6 +706,26 @@ export default function App() {
           ? 'Monitoring live setups and managing stops automatically.'
           : 'New automated entries stopped; open positions remain monitored.',
         tone: data.account.botRunning ? 'emerald' : 'amber',
+      });
+    }
+  };
+
+  const handlePauseBot = async () => {
+    if (!snapshot) return;
+    const res = await apiFetch('/api/bot/pause', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ paused: !snapshot.account.botPaused }),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      setSnapshot(data.snapshot);
+      pushToast({
+        title: data.account.botPaused ? 'Bot Paused' : 'Bot Resumed',
+        message: data.account.botPaused
+          ? 'New entries paused while open trades remain managed.'
+          : 'Automated entry scanning resumed.',
+        tone: data.account.botPaused ? 'amber' : 'emerald',
       });
     }
   };
@@ -726,7 +908,15 @@ export default function App() {
 
   const isAdmin = currentUser?.role === 'admin';
   const visibleNavItems = NAV_ITEMS.filter((n) => !n.adminOnly || isAdmin);
-  const activeNavLabel = visibleNavItems.find((n) => n.id === activeView)?.label ?? 'Trading Desk';
+  const activeNavMeta = visibleNavItems.find((n) => n.id === activeView) ?? visibleNavItems[0];
+  const activeNavLabel = activeNavMeta?.label ?? 'Bot';
+  const userInitials = (currentUser?.displayName || 'VD')
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((p) => p[0])
+    .join('')
+    .slice(0, 2)
+    .toUpperCase();
 
   if (!authChecked) {
     return (
@@ -737,15 +927,26 @@ export default function App() {
   }
 
   if (!currentUser) {
-    return <AuthGate onAuthenticated={handleAuthenticated} darkMode={darkMode} />;
+    return (
+      <AuthGate
+        onAuthenticated={handleAuthenticated}
+        darkMode={darkMode}
+        sessionNotice={sessionNotice}
+      />
+    );
   }
 
   const SidebarContent = (
-    <div className="flex flex-col h-full bg-white dark:bg-[#0d121d] border-r border-slate-200 dark:border-slate-800">
-      <div className="h-14 px-5 flex items-center justify-between border-b border-slate-200 dark:border-slate-800">
-        <span className="text-base font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap">
-          VortexDesk
-        </span>
+    <div className="flex flex-col h-full bg-[#faf9f6] dark:bg-[#0d121d] border-r border-[#e3dfd7] dark:border-slate-800">
+      <div className="h-16 px-5 flex items-center justify-between border-b border-[#e8e4dc] dark:border-slate-800">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="w-8 h-8 rounded-xl bg-[#27363b] text-white flex items-center justify-center text-xs font-bold shrink-0">
+            {userInitials}
+          </div>
+          <span className="text-base font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap truncate">
+            Tradepro-BOT
+          </span>
+        </div>
         <button
           onClick={() => setMobileMenuOpen(false)}
           className="lg:hidden p-1 text-slate-500 hover:text-slate-900 dark:hover:text-white"
@@ -766,21 +967,28 @@ export default function App() {
                 setActiveView(item.id);
                 setMobileMenuOpen(false);
               }}
-              className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+              className={`w-full flex items-center justify-between gap-2.5 px-3.5 py-2.5 rounded-2xl text-xs font-semibold transition-colors whitespace-nowrap ${
                 active
-                  ? 'bg-slate-900 text-white dark:bg-sky-600/20 dark:text-sky-300'
-                  : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800/70 hover:text-slate-900 dark:hover:text-slate-100'
+                  ? 'bg-slate-900 text-white dark:bg-emerald-600/25 dark:text-emerald-300 shadow-sm'
+                  : 'text-slate-600 dark:text-slate-400 hover:bg-[#efece6] dark:hover:bg-slate-800/70 hover:text-slate-900 dark:hover:text-slate-100'
               }`}
             >
-              <Icon className="w-4 h-4 shrink-0" />
-              <span>{item.label}</span>
+              <span className="inline-flex items-center gap-2.5">
+                <Icon className="w-4 h-4 shrink-0" />
+                <span>{item.label}</span>
+              </span>
+              {item.id === 'charts' && snapshot && snapshot.positions.length > 0 && (
+                <span className={`text-[10px] font-mono tabular-nums px-1.5 py-0.5 rounded-full ${active ? 'bg-emerald-500 text-white' : 'bg-[#e3dfd7] dark:bg-slate-800 text-slate-700 dark:text-slate-300'}`}>
+                  {snapshot.positions.length}
+                </span>
+              )}
             </button>
           );
         })}
       </nav>
 
-      {/* Signed-in User, Role & Daily Risk Gauge Footer */}
-      <div className="p-4 border-t border-slate-200 dark:border-slate-800 space-y-3 text-xs">
+      {/* Signed-in User Footer */}
+      <div className="p-4 border-t border-[#e8e4dc] dark:border-slate-800 space-y-3 text-xs">
         {snapshot && (
           <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
             <span className="inline-flex items-center gap-1.5">
@@ -789,13 +997,13 @@ export default function App() {
                   streamConnected ? 'bg-emerald-500' : 'bg-amber-500'
                 }`}
               />
-              {streamConnected ? 'Live Feed' : 'Reconnecting'}
+              {streamConnected ? 'Live' : 'Syncing'}
             </span>
-            <span>{snapshot.mt5.mode === 'mt5_live' ? 'MT5 Bridge' : 'Paper Mode'}</span>
+            <span>{snapshot.mt5.mode === 'mt5_live' ? 'MT5 Live' : 'Paper'}</span>
           </div>
         )}
 
-        <div className="pt-2.5 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2">
+        <div className="pt-2.5 border-t border-[#ece8e1] dark:border-slate-800 flex items-center justify-between gap-2">
           <div className="min-w-0">
             <div className="text-[11px] font-semibold text-slate-900 dark:text-white truncate">
               {currentUser.displayName}
@@ -806,8 +1014,8 @@ export default function App() {
           </div>
           <button
             type="button"
-            onClick={handleLogout}
-            className="p-1.5 rounded text-slate-500 hover:text-rose-600 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors shrink-0"
+            onClick={() => handleLogout()}
+            className="p-1.5 rounded-lg text-slate-500 hover:text-rose-600 hover:bg-[#efece6] dark:hover:bg-slate-800 transition-colors shrink-0"
             title="Sign Out"
             aria-label="Sign Out"
           >
@@ -819,7 +1027,7 @@ export default function App() {
   );
 
   return (
-    <div className="min-h-screen flex bg-slate-50 dark:bg-[#0b0f17] text-slate-900 dark:text-slate-100">
+    <div className="min-h-screen flex bg-[#f2f0ec] dark:bg-[#0b0f17] text-slate-900 dark:text-slate-100">
       {/* Desktop Sidebar */}
       <aside className="hidden lg:block w-60 shrink-0 sticky top-0 h-screen">{SidebarContent}</aside>
 
@@ -833,20 +1041,37 @@ export default function App() {
 
       {/* Main Content Area */}
       <div className="flex-1 min-w-0 flex flex-col">
-        {/* Clean Slim Top Bar + Top-Bar Notification Strip */}
+        {/* Clean Slim Top Bar matching Photos 2 & 3 */}
         <div className="sticky top-0 z-30">
-          <header className="relative h-14 px-4 sm:px-6 bg-white/95 dark:bg-[#0d121d]/95 backdrop-blur border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-4">
+          <header className="relative h-16 px-4 sm:px-6 bg-[#f2f0ec]/95 dark:bg-[#0d121d]/95 backdrop-blur border-b border-[#e3dfd7] dark:border-slate-800 flex items-center justify-between gap-4">
             <div className="flex items-center gap-3 min-w-0">
               <button
                 onClick={() => setMobileMenuOpen(true)}
-                className="lg:hidden p-1.5 rounded text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                className="lg:hidden p-1.5 rounded-xl text-slate-700 dark:text-slate-300 hover:bg-[#e7e3db] dark:hover:bg-slate-800"
                 aria-label="Open navigation"
               >
                 <Menu className="w-5 h-5" />
               </button>
-              <h1 className="text-sm font-semibold text-slate-900 dark:text-white truncate">
-                {activeNavLabel}
-              </h1>
+              <div className="hidden sm:flex w-9 h-9 rounded-xl bg-[#27363b] text-white items-center justify-center text-xs font-bold shrink-0">
+                {userInitials}
+              </div>
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <h1 className="text-base font-bold text-slate-900 dark:text-white truncate">
+                    {activeNavLabel}
+                  </h1>
+                  {activeView === 'dashboard' && snapshot && (
+                    <span className="hidden sm:inline text-xs text-slate-500 dark:text-slate-400 truncate">
+                      {snapshot.mt5.selectedBrokerName !== 'Not Configured' ? snapshot.mt5.selectedBrokerName : 'Tradepro-BOT'}
+                    </span>
+                  )}
+                </div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                  {activeView === 'dashboard'
+                    ? `${selectedSymbol}${snapshot?.mt5.accountLogin ? ` · #${snapshot.mt5.accountLogin}` : ''}`
+                    : activeNavMeta?.subtitle || ''}
+                </div>
+              </div>
             </div>
 
             <div className="flex items-center gap-2 shrink-0">
@@ -971,13 +1196,71 @@ export default function App() {
                 {soundEnabled ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
               </button>
 
+              <div className="relative" ref={themeMenuRef}>
+                <button
+                  type="button"
+                  onClick={() => setThemeMenuOpen((v) => !v)}
+                  className="p-2 rounded-md border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                  title={`Theme: ${THEME_MAP[themeId].label}`}
+                  aria-label="Change color theme"
+                  aria-expanded={themeMenuOpen}
+                >
+                  <Palette className="w-4 h-4" />
+                </button>
+
+                {themeMenuOpen && (
+                  <div className="fixed right-3 top-16 sm:absolute sm:right-0 sm:top-full sm:mt-2 w-56 rounded-2xl border border-[#e3dfd7] dark:border-slate-800 bg-white dark:bg-[#0f141f] shadow-2xl p-2 z-50">
+                    <div className="px-2.5 py-1.5 text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                      Terminal Theme
+                    </div>
+                    <div className="space-y-1">
+                      {APP_THEMES.map((t) => {
+                        const active = t.id === themeId;
+                        return (
+                          <button
+                            key={t.id}
+                            type="button"
+                            onClick={() => {
+                              setThemeId(t.id);
+                              setThemeMenuOpen(false);
+                            }}
+                            className={`w-full flex items-center justify-between gap-2.5 px-2.5 py-2 rounded-xl text-left transition-colors ${
+                              active
+                                ? 'bg-[#efece6] dark:bg-slate-800 text-slate-900 dark:text-white'
+                                : 'text-slate-600 dark:text-slate-300 hover:bg-[#f7f5f1] dark:hover:bg-slate-800/60'
+                            }`}
+                          >
+                            <div className="min-w-0">
+                              <div className="text-xs font-semibold truncate">{t.label}</div>
+                              <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                                {t.description}
+                              </div>
+                            </div>
+                            <div className="flex items-center -space-x-1 shrink-0">
+                              {t.swatches.map((hex, i) => (
+                                <span
+                                  key={i}
+                                  className="w-3.5 h-3.5 rounded-full border border-black/15"
+                                  style={{ backgroundColor: hex }}
+                                />
+                              ))}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+
               <button
-                onClick={() => setDarkMode((v) => !v)}
-                className="p-2 rounded-md border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
-                title={darkMode ? 'Switch to light mode' : 'Switch to dark mode'}
-                aria-label="Toggle dark mode"
+                type="button"
+                onClick={fetchChart}
+                className="hidden sm:inline-flex p-2 rounded-xl border border-[#ded9d0] dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-[#f7f5f1] dark:hover:bg-slate-800 transition-colors"
+                title="Refresh live chart"
+                aria-label="Refresh live chart"
               >
-                {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+                <RefreshCw className="w-4 h-4" />
               </button>
 
               {snapshot && (
@@ -986,16 +1269,20 @@ export default function App() {
                   onClick={handleToggleBot}
                   title={snapshot.account.botRunning ? 'Stop Bot' : 'Start Bot'}
                   aria-label={snapshot.account.botRunning ? 'Stop Bot' : 'Start Bot'}
-                  className={`w-9 h-9 rounded-full inline-flex items-center justify-center transition-all shrink-0 shadow-sm focus:outline-none ${
+                  className={`px-3 py-1.5 rounded-full inline-flex items-center gap-1.5 text-xs font-semibold transition-all shrink-0 shadow-sm ${
                     snapshot.account.botRunning
-                      ? 'bg-rose-600 hover:bg-rose-700 text-white ring-2 ring-rose-500/35'
-                      : 'bg-emerald-600 hover:bg-emerald-700 text-white ring-2 ring-emerald-500/25'
+                      ? 'bg-[#e8f4ec] text-[#15803d] border border-[#c3e2cd] dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-800'
+                      : 'bg-[#ebe8e1] text-slate-700 border border-[#dad5cb] dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700'
                   }`}
                 >
+                  <span className={`w-2 h-2 rounded-full ${snapshot.account.botRunning ? (snapshot.account.botPaused ? 'bg-amber-500' : 'bg-[#16a34a]') : 'bg-slate-400'}`} />
+                  <span className="hidden sm:inline">
+                    {snapshot.account.botRunning ? (snapshot.account.botPaused ? 'Paused' : 'Live') : 'Stopped'}
+                  </span>
                   {snapshot.account.botRunning ? (
-                    <Square className="w-3.5 h-3.5 fill-current" />
+                    <Square className="w-2.5 h-2.5 fill-current sm:hidden" />
                   ) : (
-                    <Play className="w-4 h-4 fill-current translate-x-[1px]" />
+                    <Play className="w-2.5 h-2.5 fill-current sm:hidden" />
                   )}
                 </button>
               )}
@@ -1062,13 +1349,30 @@ export default function App() {
         </div>
 
         {/* Active View Viewport */}
-        <main className="flex-1 p-4 sm:p-6 max-w-[1600px] w-full mx-auto">
+        <main className="flex-1 p-4 sm:p-6 pb-24 lg:pb-8 max-w-[1440px] w-full mx-auto">
           {!snapshot ? (
             <div className="flex flex-col items-center justify-center py-24 text-slate-500 dark:text-slate-400 gap-3">
-              <Activity className="w-6 h-6 animate-pulse text-sky-500" />
+              <Activity className="w-6 h-6 animate-pulse text-[#15803d]" />
               <p className="text-sm">Connecting to live market stream...</p>
             </div>
           ) : activeView === 'dashboard' ? (
+            <BotControlView
+              snapshot={snapshot}
+              selectedSymbol={selectedSymbol}
+              onSelectSymbol={setSelectedSymbol}
+              timeframe={timeframe}
+              chart={chart}
+              onToggleBot={handleToggleBot}
+              onPauseBot={handlePauseBot}
+              onRestartSession={handleResetSession}
+              onExecuteManual={handleExecuteManual}
+              onClosePosition={handleClosePosition}
+              onFlattenAll={handleFlattenAll}
+              onSaveSettings={handleSaveSettings}
+              onOpenFullChart={() => setActiveView('charts')}
+              onOpenConfig={() => setActiveView('strategies')}
+            />
+          ) : activeView === 'charts' ? (
             <DashboardView
               snapshot={snapshot}
               selectedSymbol={selectedSymbol}
@@ -1121,6 +1425,42 @@ export default function App() {
           )}
         </main>
       </div>
+
+      {/* Fixed Mobile Bottom Tab Bar matching Photos 2 & 3 */}
+      <nav
+        aria-label="Primary navigation"
+        className="fixed bottom-0 inset-x-0 z-40 lg:hidden bg-[#faf9f6]/95 dark:bg-[#0d121d]/95 backdrop-blur-md border-t border-[#e3dfd7] dark:border-slate-800 grid grid-cols-4 h-16 px-2"
+      >
+        {BOTTOM_TABS.map((tab) => {
+          const Icon = tab.icon;
+          const active = activeView === tab.id;
+          const showBadge = tab.id === 'charts' && snapshot && snapshot.positions.length > 0;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setActiveView(tab.id)}
+              className={`relative flex flex-col items-center justify-center gap-1 min-h-[44px] transition-colors ${
+                active
+                  ? 'text-slate-900 dark:text-emerald-400'
+                  : 'text-slate-500 dark:text-slate-400'
+              }`}
+            >
+              <span className="relative">
+                <Icon className={`w-5 h-5 ${active ? 'stroke-[2.3]' : 'stroke-[1.8]'}`} />
+                {showBadge && (
+                  <span className="absolute -top-1.5 -right-2.5 min-w-[16px] h-4 px-1 rounded-full bg-[#15803d] text-white text-[9px] font-bold font-mono tabular-nums flex items-center justify-center">
+                    {snapshot.positions.length}
+                  </span>
+                )}
+              </span>
+              <span className={`text-[10px] leading-none ${active ? 'font-bold' : 'font-medium'}`}>
+                {tab.label}
+              </span>
+            </button>
+          );
+        })}
+      </nav>
       <OfflineIndicator />
     </div>
   );

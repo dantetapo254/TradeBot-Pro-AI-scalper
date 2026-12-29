@@ -432,53 +432,166 @@ export function Mt5BridgeView({
         </div>
       </div>
 
-      {/* Compact Active Broker & Status Strip */}
-      <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f141f] p-4">
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <div className="flex items-center gap-3 min-w-0">
-            <BrokerLogo brokerId={mt5.selectedBrokerId} name={mt5.selectedBrokerName} size="lg" />
-            <div className="min-w-0">
-              <div className="flex items-center gap-2 flex-wrap">
-                <span className="text-sm font-semibold text-slate-900 dark:text-white">
-                  {mt5.selectedBrokerName === 'Not Configured' ? 'No Broker Selected Yet' : mt5.selectedBrokerName}
-                </span>
-                <span
-                  className={`inline-flex items-center gap-1.5 text-[11px] font-medium ${
-                    mt5.connected
-                      ? 'text-emerald-600 dark:text-emerald-400'
-                      : 'text-amber-600 dark:text-amber-400'
-                  }`}
-                >
-                  <span
-                    className={`w-1.5 h-1.5 rounded-full ${
-                      mt5.connected ? 'bg-emerald-500' : 'bg-amber-500'
-                    }`}
-                  />
-                  {mt5.connected ? 'EA Connected' : 'Awaiting Heartbeat'}
-                </span>
-              </div>
-              <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate">
-                {mt5.selectedBrokerServer || 'Choose a broker or enter your server below'}
-                {mt5.symbolSuffix ? ` · suffix "${mt5.symbolSuffix}"` : ''}
-                {mt5.accountEquity !== null ? ` · Equity ${formatUsd(mt5.accountEquity)}` : ''}
-                {mt5.pingMs !== null ? ` · ${mt5.pingMs}ms` : ''}
-              </div>
+      {/* Connected / Active Account Banner (matches Photo 2) */}
+      <div
+        className={`rounded-3xl border p-4 flex flex-wrap items-center justify-between gap-4 ${
+          mt5.connected
+            ? 'bg-[#e8f4ec] border-[#c8e4d1] dark:bg-emerald-950/35 dark:border-emerald-900/60'
+            : 'bg-white border-[#e3dfd7] dark:bg-[#0f141f] dark:border-slate-800'
+        }`}
+      >
+        <div className="flex items-center gap-3.5 min-w-0">
+          <BrokerLogo brokerId={mt5.selectedBrokerId} name={mt5.selectedBrokerName} size="lg" />
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="text-sm font-bold text-slate-900 dark:text-white">
+                {mt5.connected ? 'MT5 Connected' : 'Bridge Ready'} ·{' '}
+                {mt5.selectedBrokerName === 'Not Configured' ? 'Select a Broker' : mt5.selectedBrokerName}
+              </span>
+              <span
+                className={`text-xs font-semibold ${
+                  mt5.connected
+                    ? 'text-[#15803d] dark:text-emerald-400'
+                    : 'text-amber-700 dark:text-amber-400'
+                }`}
+              >
+                {mt5.connected ? 'Linked' : 'Paper Mode'}
+              </span>
             </div>
-          </div>
-
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => setPickerOpen(true)}
-              className="rounded-md bg-slate-900 dark:bg-sky-600 hover:bg-slate-800 dark:hover:bg-sky-500 text-white px-3.5 py-2 text-xs font-semibold transition-colors whitespace-nowrap"
-            >
-              Choose Broker ({MT5_BROKERS.length - 1}+)
-            </button>
+            <div className="text-xs font-mono tabular-nums text-slate-600 dark:text-slate-400 truncate mt-0.5">
+              {userName}
+              {mt5.accountLogin || mt5.expectedAccountLogin ? ` · #${mt5.accountLogin || mt5.expectedAccountLogin}` : ''}
+              {mt5.brokerServer || mt5.selectedBrokerServer ? ` · ${mt5.brokerServer || mt5.selectedBrokerServer}` : ''}
+              {mt5.accountEquity !== null ? ` · ${formatUsd(mt5.accountEquity)}` : ''}
+            </div>
           </div>
         </div>
 
+        <button
+          type="button"
+          onClick={() => setPickerOpen(true)}
+          className="px-3.5 py-2 rounded-xl border border-[#d6d1c7] dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-[#f7f5f1] dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
+        >
+          Browse All ({MT5_BROKERS.length - 1}+)
+        </button>
+      </div>
+
+      {/* 01 Select Broker Inline Card (matches Photo 2) */}
+      <div className="rounded-3xl border border-[#e3dfd7] dark:border-slate-800 bg-white dark:bg-[#0f141f] p-5 shadow-sm space-y-4">
+        <div>
+          <div className="flex items-center gap-2.5">
+            <span className="inline-flex items-center justify-center w-6 h-6 rounded-lg bg-[#f2f0ec] dark:bg-slate-800 text-[11px] font-bold font-mono text-slate-700 dark:text-slate-200">
+              01
+            </span>
+            <h3 className="text-base font-bold text-slate-900 dark:text-white">
+              Select Broker
+            </h3>
+          </div>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+            Pick a featured liquidity broker or search {MT5_BROKERS.length - 1}+ MT5 brokers worldwide.
+          </p>
+        </div>
+
+        {/* 6 Featured Liquidity Brokers Row (Exness, JustMarkets, IC Markets, XM, Pepperstone, FBS) */}
+        <div className="grid grid-cols-3 sm:grid-cols-6 gap-2.5">
+          {['exness', 'justmarkets', 'ic_markets', 'xm', 'pepperstone', 'fbs']
+            .map((id) => BROKER_MAP[id])
+            .filter(Boolean)
+            .map((broker) => {
+              const selected = mt5.selectedBrokerId === broker.id;
+              return (
+                <button
+                  key={broker.id}
+                  type="button"
+                  disabled={savingBroker}
+                  onClick={() => handleSelectBroker(broker)}
+                  className={`flex flex-col items-center justify-center gap-2 rounded-2xl border py-3 px-2 transition-all ${
+                    selected
+                      ? 'border-slate-900 bg-white dark:border-emerald-500 dark:bg-slate-800/80 shadow-sm ring-1 ring-slate-900/10 dark:ring-emerald-500/20'
+                      : 'border-[#e6e2da] dark:border-slate-800 bg-[#f9f8f5] dark:bg-slate-900/50 hover:bg-white dark:hover:bg-slate-800'
+                  }`}
+                >
+                  <BrokerLogo brokerId={broker.id} name={broker.name} size="md" />
+                  <span className="text-[11px] font-semibold text-slate-800 dark:text-slate-200 truncate max-w-full">
+                    {broker.name.replace(' Markets', ' Mkts').replace('Pepperstone', 'Pepperst.')}
+                  </span>
+                </button>
+              );
+            })}
+        </div>
+
+        {/* Selected Broker Banner */}
+        <div className="rounded-2xl border border-[#e6e2da] dark:border-slate-800 bg-[#f9f8f5] dark:bg-slate-900/60 px-4 py-3 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <BrokerLogo brokerId={mt5.selectedBrokerId} name={mt5.selectedBrokerName} size="md" />
+            <div className="min-w-0">
+              <div className="text-[10px] font-semibold tracking-wider text-slate-500 dark:text-slate-400">
+                Selected Broker
+              </div>
+              <div className="text-sm font-bold text-slate-900 dark:text-white truncate">
+                {mt5.selectedBrokerName === 'Not Configured' ? 'None selected' : mt5.selectedBrokerName}
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setBrokerSearch('')}
+            className="text-xs font-semibold text-slate-700 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white px-2.5 py-1.5 rounded-lg hover:bg-white dark:hover:bg-slate-800 transition-colors"
+          >
+            {brokerSearch ? 'Clear' : 'All'}
+          </button>
+        </div>
+
+        {/* Search Broker Input */}
+        <div className="relative">
+          <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+          <input
+            type="text"
+            placeholder="Search broker (Exness, IC Markets, XM, FTMO...)"
+            value={brokerSearch}
+            onChange={(e) => setBrokerSearch(e.target.value)}
+            className="w-full rounded-2xl border border-[#e0dbd2] dark:border-slate-700 bg-[#f9f8f5] dark:bg-slate-900 pl-10 pr-4 py-2.5 text-xs text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-slate-900/15 dark:focus:ring-emerald-500/40"
+          />
+        </div>
+
+        {/* 2-Column Scrollable Broker Grid (matches Photo 2) */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-[250px] overflow-y-auto pr-1">
+          {filteredBrokers.slice(0, 24).map((broker) => {
+            const active = mt5.selectedBrokerId === broker.id;
+            return (
+              <button
+                key={broker.id}
+                type="button"
+                disabled={savingBroker}
+                onClick={() => handleSelectBroker(broker)}
+                className={`flex items-center gap-3 rounded-2xl border px-3.5 py-2.5 text-left transition-all ${
+                  active
+                    ? 'border-slate-900 dark:border-emerald-500 bg-[#f4f2ee] dark:bg-slate-800'
+                    : 'border-[#e8e4dc] dark:border-slate-800 bg-white dark:bg-slate-900/40 hover:bg-[#f9f8f5] dark:hover:bg-slate-800/60'
+                }`}
+              >
+                <BrokerLogo brokerId={broker.id} name={broker.name} size="md" />
+                <div className="min-w-0 flex-1">
+                  <div className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                    {broker.name}
+                  </div>
+                  <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate">
+                    {broker.sampleServer}
+                  </div>
+                </div>
+                {active && <Check className="w-4 h-4 text-[#15803d] dark:text-emerald-400 shrink-0" />}
+              </button>
+            );
+          })}
+          {filteredBrokers.length === 0 && (
+            <div className="sm:col-span-2 py-6 text-center text-xs text-slate-500 dark:text-slate-400">
+              No broker matched &ldquo;{brokerSearch}&rdquo;. Use &ldquo;Browse All&rdquo; to configure a custom server.
+            </div>
+          )}
+        </div>
+
         {brokerSavedNote && (
-          <div className="mt-3 rounded border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/30 px-3 py-1.5 text-xs text-emerald-700 dark:text-emerald-300">
+          <div className="rounded-xl border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/30 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300">
             {brokerSavedNote}
           </div>
         )}

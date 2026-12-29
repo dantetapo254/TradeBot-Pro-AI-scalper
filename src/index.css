@@ -6,18 +6,88 @@
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
-:root {
+:root,
+html[data-theme="stone"] {
   color-scheme: light;
+  --vd-canvas: #f2f0ec;
+  --vd-surface: #faf9f6;
+  --vd-border: #e3dfd7;
+  --vd-chart-card: #1f3338;
 }
 
+html[data-theme="paper"] {
+  color-scheme: light;
+  --vd-canvas: #eef4f1;
+  --vd-surface: #ffffff;
+  --vd-border: #d2e0d9;
+  --vd-chart-card: #0f2926;
+}
+
+html[data-theme="obsidian"],
 .dark {
   color-scheme: dark;
+  --vd-canvas: #0b0f17;
+  --vd-surface: #0f141f;
+  --vd-border: #1e293b;
+  --vd-chart-card: #122126;
+}
+
+html[data-theme="ocean"] {
+  color-scheme: dark;
+  --vd-canvas: #07111c;
+  --vd-surface: #0c1b2c;
+  --vd-border: #1a3048;
+  --vd-chart-card: #0c2235;
+}
+
+/* Apply active theme canvas & surface tint seamlessly across shell */
+.vd-shell-canvas {
+  background-color: var(--vd-canvas);
+}
+
+.vd-shell-surface {
+  background-color: var(--vd-surface);
+  border-color: var(--vd-border);
+}
+
+html[data-theme="paper"] .bg-\[\#f2f0ec\],
+html[data-theme="paper"] .bg-\[\#f2f0ec\]\/95 {
+  background-color: #eef4f1 !important;
+}
+html[data-theme="paper"] .bg-\[\#faf9f6\] {
+  background-color: #f8fbfa !important;
+}
+html[data-theme="paper"] .border-\[\#e3dfd7\],
+html[data-theme="paper"] .border-\[\#e8e4dc\] {
+  border-color: #cfe0d8 !important;
+}
+
+html[data-theme="ocean"] .dark\:bg-\[\#0b0f17\],
+html[data-theme="ocean"].dark .dark\:bg-\[\#0b0f17\] {
+  background-color: #07111c !important;
+}
+html[data-theme="ocean"].dark .dark\:bg-\[\#0d121d\],
+html[data-theme="ocean"].dark .dark\:bg-\[\#0d121d\]\/95 {
+  background-color: #0a1726 !important;
+}
+html[data-theme="ocean"].dark .dark\:bg-\[\#0f141f\] {
+  background-color: #0d1d2f !important;
+}
+html[data-theme="ocean"].dark .dark\:border-slate-800 {
+  border-color: #1a314a !important;
+}
+html[data-theme="ocean"].dark .dark\:bg-slate-900 {
+  background-color: #091523 !important;
+}
+html[data-theme="ocean"].dark .dark\:border-slate-700 {
+  border-color: #24405f !important;
 }
 
 @layer base {
   html,
   body {
     font-family: var(--font-sans);
+    background-color: var(--vd-canvas);
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
   }

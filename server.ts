@@ -117,10 +117,15 @@ function extractBearerToken(req: Request): string | undefined {
 }
 
 function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
-  const session = authManager.verifySession(extractBearerToken(req));
+  const rawToken = extractBearerToken(req);
+  const session = authManager.verifySession(rawToken);
   if (!session) {
     res.status(401).json({ error: 'Authentication required. Please sign in.' });
     return;
+  }
+  // Only refresh idle timeout on explicit mutating requests (never passive GET/SSE polls)
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    authManager.touchSession(rawToken);
   }
   req.authSession = session;
   req.userEngine = engineRegistry.getOrCreate(session.userId);
@@ -128,7 +133,8 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): voi
 }
 
 function requireAdmin(req: AuthedRequest, res: Response, next: NextFunction): void {
-  const session = authManager.verifySession(extractBearerToken(req));
+  const rawToken = extractBearerToken(req);
+  const session = authManager.verifySession(rawToken);
   if (!session) {
     res.status(401).json({ error: 'Authentication required.' });
     return;
@@ -136,6 +142,9 @@ function requireAdmin(req: AuthedRequest, res: Response, next: NextFunction): vo
   if (session.role !== 'admin') {
     res.status(403).json({ error: 'Administrator privileges required for this action.' });
     return;
+  }
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    authManager.touchSession(rawToken);
   }
   req.authSession = session;
   next();
@@ -214,10 +223,20 @@ app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res: Response) => {
   });
 });
 
+app.post('/api/auth/activity', (req: Request, res: Response) => {
+  const session = authManager.touchSession(extractBearerToken(req));
+  if (!session) {
+    res.status(401).json({ error: 'Session expired due to inactivity. Please sign in again.' });
+    return;
+  }
+  res.json({ ok: true, lastActiveAt: session.lastActiveAt });
+});
+
 app.post('/api/auth/bootstrap-admin', (req: Request, res: Response) => {
   try {
     const body = req.body ?? {};
     const session = authManager.bootstrapAdmin(String(body.displayName || ''), String(body.password || ''));
+    engineRegistry.getOrCreate(session.user.id).setBotRunning(false);
     setSessionCookie(req, res, session.sessionToken, session.expiresAt);
     res.status(201).json(session);
   } catch (err) {
@@ -228,6 +247,7 @@ app.post('/api/auth/bootstrap-admin', (req: Request, res: Response) => {
 app.post('/api/auth/admin-login', (req: Request, res: Response) => {
   try {
     const session = authManager.adminLogin(String(req.body?.password || ''));
+    engineRegistry.getOrCreate(session.user.id).setBotRunning(false);
     setSessionCookie(req, res, session.sessionToken, session.expiresAt);
     res.json(session);
   } catch (err) {
@@ -238,6 +258,7 @@ app.post('/api/auth/admin-login', (req: Request, res: Response) => {
 app.post('/api/auth/passcode-login', (req: Request, res: Response) => {
   try {
     const session = authManager.passcodeLogin(String(req.body?.passcode || ''));
+    engineRegistry.getOrCreate(session.user.id).setBotRunning(false);
     setSessionCookie(req, res, session.sessionToken, session.expiresAt);
     res.json(session);
   } catch (err) {
@@ -276,6 +297,7 @@ app.post('/api/auth/register-key/verify', (req: Request, res: Response) => {
         typeof body.devicePublicKeySpkiBase64 === 'string' ? body.devicePublicKeySpkiBase64 : undefined,
       signatureBase64Url: typeof body.signatureBase64Url === 'string' ? body.signatureBase64Url : undefined,
     });
+    engineRegistry.getOrCreate(session.user.id).setBotRunning(false);
     setSessionCookie(req, res, session.sessionToken, session.expiresAt);
     res.status(201).json(session);
   } catch (err) {
@@ -307,6 +329,7 @@ app.post('/api/auth/biometric-login/verify', (req: Request, res: Response) => {
       webauthnCredId: typeof body.webauthnCredId === 'string' ? body.webauthnCredId : undefined,
       signatureBase64Url: typeof body.signatureBase64Url === 'string' ? body.signatureBase64Url : undefined,
     });
+    engineRegistry.getOrCreate(session.user.id).setBotRunning(false);
     setSessionCookie(req, res, session.sessionToken, session.expiresAt);
     res.json(session);
   } catch (err) {
@@ -315,7 +338,12 @@ app.post('/api/auth/biometric-login/verify', (req: Request, res: Response) => {
 });
 
 app.post('/api/auth/logout', (req: Request, res: Response) => {
-  authManager.revokeSession(extractBearerToken(req));
+  const rawToken = extractBearerToken(req);
+  const session = authManager.verifySession(rawToken);
+  if (session) {
+    engineRegistry.getOrCreate(session.userId).setBotRunning(false);
+  }
+  authManager.revokeSession(rawToken);
   clearSessionCookie(req, res);
   res.json({ ok: true });
 });
@@ -711,6 +739,13 @@ app.post('/api/bot/toggle', requireAuth, (req: AuthedRequest, res: Response) => 
   const userEngine = getUserEngine(req);
   const running = Boolean(req.body?.running);
   const account = userEngine.setBotRunning(running);
+  res.json({ account, snapshot: userEngine.getSnapshot() });
+});
+
+app.post('/api/bot/pause', requireAuth, (req: AuthedRequest, res: Response) => {
+  const userEngine = getUserEngine(req);
+  const paused = Boolean(req.body?.paused);
+  const account = userEngine.setBotPaused(paused);
   res.json({ account, snapshot: userEngine.getSnapshot() });
 });
 

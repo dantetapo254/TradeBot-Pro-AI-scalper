@@ -14,13 +14,14 @@ import type { AuthSessionPayload, AuthStatusPayload } from '../types/auth';
 interface AuthGateProps {
   onAuthenticated: (session: AuthSessionPayload, notice?: string) => void;
   darkMode?: boolean;
+  sessionNotice?: string | null;
 }
 
 type AuthTab = 'passcode' | 'biometric_login' | 'register_key';
 type GateStage = 'welcome' | 'login';
 
-export function AuthGate({ onAuthenticated, darkMode }: AuthGateProps) {
-  const [stage, setStage] = useState<GateStage>('welcome');
+export function AuthGate({ onAuthenticated, darkMode, sessionNotice }: AuthGateProps) {
+  const [stage, setStage] = useState<GateStage>(sessionNotice ? 'login' : 'welcome');
   const [status, setStatus] = useState<AuthStatusPayload | null>(null);
   const [tab, setTab] = useState<AuthTab>('passcode');
   const [loading, setLoading] = useState(false);
@@ -55,6 +56,13 @@ export function AuthGate({ onAuthenticated, darkMode }: AuthGateProps) {
 
     isPlatformBiometricSupported().then(setBioReady).catch(() => setBioReady(false));
   }, []);
+
+  useEffect(() => {
+    if (sessionNotice) {
+      setStage('login');
+      setError(sessionNotice);
+    }
+  }, [sessionNotice]);
 
   const handleBootstrapAdmin = async (e: FormEvent) => {
     e.preventDefault();

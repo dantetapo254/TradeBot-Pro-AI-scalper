@@ -18,6 +18,7 @@ import type {
   OpenPosition,
   OrderSide,
   RiskSettings,
+  StrategyDecision,
   StrategyId,
   SymbolChartPayload,
   Timeframe,
@@ -31,6 +32,7 @@ import {
 import {
   calcLotSizeFromRisk,
   calcPositionPnl,
+  chooseRegimeStrategy,
   computeIndicators,
   detectCandlestickPatterns,
   evaluateScalpSignal,
@@ -118,7 +120,15 @@ export class ScalpingEngine {
   private signals: BreakoutSignal[] = [];
   private equityCurve: EquityPoint[] = [];
   private executionMode: ExecutionMode = 'paper';
-  private botRunning = true;
+  private botRunning = false;
+  private botPaused = false;
+  private sessionStartedAt = Date.now();
+  private consecutiveLosses = 0;
+  private maxConsecutiveLossesHit = 0;
+  private lastActionText: string | null = 'Bot idle — press Start Bot to trade';
+  private lastActionLatencyMs: number | null = null;
+  private lastCollectiveCycleAt = 0;
+  private activeStrategyDecision: StrategyDecision | null = null;
   private circuitBreakerTripped = false;
   private circuitBreakerReason: string | null = null;
   private latencies: number[] = [];
@@ -213,7 +223,9 @@ export class ScalpingEngine {
       }
       this.expectedAccountLogin = init.expectedAccountLogin ?? null;
       this.expectedBrokerServer = init.expectedBrokerServer ?? null;
-      if (typeof init.botRunning === 'boolean') this.botRunning = init.botRunning;
+      // Always start stopped on boot so the user explicitly presses Start Bot
+      this.botRunning = false;
+      this.botPaused = false;
       if (typeof init.startingBalance === 'number' && Number.isFinite(init.startingBalance) && init.startingBalance > 0) {
         this.startingBalance = init.startingBalance;
       }
@@ -709,8 +721,218 @@ export class ScalpingEngine {
       }
     }
 
-    // Loss guard removed — positions run continuously until TP/SL/trailing/quick-profit close or manual stop.
-    void this.computeRealizedToday;
+    // Collective Profit Target Cycle: when combined floating P/L of all open trades hits target (e.g. $5), close ALL and open fresh ones
+    if (
+      this.riskSettings.collectiveProfitEnabled &&
+      this.riskSettings.collectiveProfitTargetUsd > 0 &&
+      this.positions.length > 0 &&
+      now - this.lastCollectiveCycleAt > 2500
+    ) {
+      const collectivePnl = this.positions.reduce((sum, p) => sum + p.unrealizedPnl, 0);
+      if (collectivePnl >= this.riskSettings.collectiveProfitTargetUsd) {
+        const closedCount = this.positions.length;
+        const prevSymbols = Array.from(new Set(this.positions.map((p) => p.symbol)));
+        this.lastCollectiveCycleAt = now;
+        this.flattenAll('TP');
+        for (const sym of prevSymbols) {
+          const st = this.symbols.get(sym);
+          if (st) st.lastTradeAt = 0;
+        }
+        const roundedPnl = Math.round(collectivePnl * 100) / 100;
+        let reopenedCount = 0;
+        if (
+          this.riskSettings.collectiveReopenOnClose &&
+          this.botRunning &&
+          !this.botPaused &&
+          !this.circuitBreakerTripped
+        ) {
+          reopenedCount = this.openFreshCyclePositions(
+            Math.min(closedCount, this.riskSettings.maxConcurrentTrades),
+            now
+          );
+        }
+        const actionMsg =
+          reopenedCount > 0
+            ? `Collective TP +$${roundedPnl.toFixed(2)} — closed ${closedCount}, opened ${reopenedCount} new`
+            : `Collective TP +$${roundedPnl.toFixed(2)} — closed all ${closedCount} trade(s)`;
+        this.lastActionText = actionMsg;
+        this.emit('alert', {
+          id: `CT-${now}`,
+          severity: 'success',
+          title: 'Collective Profit Target Hit',
+          message: actionMsg,
+          timestamp: now,
+        });
+        this.persistState();
+      }
+    }
+
+    // Prolonged-loss protection circuit breaker (user-configurable)
+    if (this.botRunning && !this.circuitBreakerTripped) {
+      this.evaluateLossGuard();
+    }
+  }
+
+  private openFreshCyclePositions(targetCount: number, now: number): number {
+    const count = Math.max(1, Math.min(targetCount, this.riskSettings.maxConcurrentTrades));
+    const watched = this.riskSettings.watchedSymbols.length > 0
+      ? this.riskSettings.watchedSymbols
+      : Array.from(this.symbols.keys());
+
+    // Build scored candidate list from live indicators / strategy signals
+    const candidates: {
+      symbol: string;
+      side: OrderSide;
+      confidence: number;
+      strategy: StrategyId;
+      strategyLabel: string;
+    }[] = [];
+
+    for (const sym of watched) {
+      const state = this.symbols.get(sym);
+      if (!state) continue;
+      const evalResult = evaluateScalpSignal(
+        state.candles['1m'],
+        state.indicators1m,
+        state.patterns1m,
+        this.riskSettings.activeStrategy
+      );
+      if (evalResult) {
+        candidates.push({
+          symbol: sym,
+          side: evalResult.side,
+          confidence: evalResult.confidence,
+          strategy: evalResult.strategy,
+          strategyLabel: evalResult.strategyLabel,
+        });
+      } else {
+        const ind = state.indicators1m;
+        const smcBull = ind.smc?.bias === 'Bullish';
+        const smcBear = ind.smc?.bias === 'Bearish';
+        const side: OrderSide =
+          smcBull && !smcBear ? 'BUY' : smcBear && !smcBull ? 'SELL' : ind.ema9 >= ind.ema21 ? 'BUY' : 'SELL';
+        const chosen = chooseRegimeStrategy(ind, state.lastPrice);
+        candidates.push({
+          symbol: sym,
+          side,
+          confidence: 55,
+          strategy: chosen.strategy,
+          strategyLabel: `${chosen.label} (Cycle)`,
+        });
+      }
+    }
+
+    candidates.sort((a, b) => b.confidence - a.confidence);
+    let opened = 0;
+
+    for (const cand of candidates) {
+      if (opened >= count) break;
+      const state = this.symbols.get(cand.symbol);
+      if (!state) continue;
+      const hasConflict = this.riskSettings.allowHedging
+        ? this.positions.some((p) => p.symbol === cand.symbol && p.side === cand.side)
+        : this.positions.some((p) => p.symbol === cand.symbol);
+      if (hasConflict) continue;
+
+      const cfg = state.config;
+      const entry = cand.side === 'BUY' ? state.ask : state.bid;
+      const safe = this.computeSafeStopDistances(
+        cfg,
+        state,
+        entry,
+        this.riskSettings.slAtrMultiplier,
+        this.riskSettings.tpAtrMultiplier
+      );
+      const sl = roundPrice(cand.side === 'BUY' ? entry - safe.slDist : entry + safe.slDist, cfg);
+      const tp = roundPrice(cand.side === 'BUY' ? entry + safe.tpDist : entry - safe.tpDist, cfg);
+      const lots =
+        this.riskSettings.sizingMode === 'fixed'
+          ? this.riskSettings.fixedLotSize
+          : calcLotSizeFromRisk(
+              this.executionMode === 'mt5_live' && this.mt5AccountBalance !== null
+                ? this.mt5AccountBalance
+                : this.balance,
+              this.riskSettings.riskPerTradePct,
+              safe.slDist,
+              cfg
+            );
+
+      try {
+        if (this.executionMode === 'mt5_live') {
+          const mt5Status = this.getMt5Status();
+          if (mt5Status.connected && mt5Status.accountMatched !== false) {
+            this.enqueueLiveMt5Order({
+              symbol: cand.symbol,
+              side: cand.side,
+              lotSize: lots,
+              stopLoss: sl,
+              takeProfit: tp,
+              strategyLabel: cand.strategyLabel,
+            });
+            opened++;
+          }
+        } else {
+          this.openPositionInternal({
+            symbol: cand.symbol,
+            side: cand.side,
+            lotSize: lots,
+            stopLoss: sl,
+            takeProfit: tp,
+            strategy: cand.strategy,
+            strategyLabel: cand.strategyLabel,
+          });
+          state.lastTradeAt = now;
+          opened++;
+        }
+      } catch {
+        // Skip invalid symbol and try next candidate
+      }
+    }
+
+    return opened;
+  }
+
+  private evaluateLossGuard(): void {
+    const rs = this.riskSettings;
+    if (!rs.lossGuardEnabled) return;
+
+    const netToday = Math.round((this.computeRealizedToday() + this.computeUnrealizedPnl()) * 100) / 100;
+    const equity = this.computeEquity();
+    const peak = Math.max(
+      this.startingBalance,
+      ...this.equityCurve.map((pt) => pt.equity)
+    );
+    const drawdownUsd = Math.max(0, peak - equity);
+    const drawdownPct = peak > 0 ? (drawdownUsd / peak) * 100 : 0;
+
+    let reason: string | null = null;
+
+    if (rs.maxConsecutiveLosses > 0 && this.consecutiveLosses >= rs.maxConsecutiveLosses) {
+      reason = `Session terminated: ${this.consecutiveLosses} consecutive losses reached your limit (${rs.maxConsecutiveLosses}).`;
+    } else if (rs.maxDailyLossUsd > 0 && netToday <= -Math.abs(rs.maxDailyLossUsd)) {
+      reason = `Session terminated: Net loss $${Math.abs(netToday).toFixed(2)} reached your max session loss limit ($${rs.maxDailyLossUsd.toFixed(2)}).`;
+    } else if (rs.maxDrawdownPct > 0 && drawdownPct >= rs.maxDrawdownPct && netToday < 0) {
+      reason = `Session terminated: Drawdown ${drawdownPct.toFixed(1)}% hit your limit (${rs.maxDrawdownPct.toFixed(1)}%).`;
+    }
+
+    if (!reason) return;
+
+    this.circuitBreakerTripped = true;
+    this.circuitBreakerReason = reason;
+    this.botRunning = false;
+    this.botPaused = false;
+    if (rs.autoFlattenOnLossLimit && this.positions.length > 0) {
+      this.flattenAll('CIRCUIT_BREAKER');
+    }
+    this.lastActionText = reason;
+    this.emit('alert', {
+      id: `CB-${Date.now()}`,
+      severity: 'error',
+      title: 'Loss Guard Triggered',
+      message: reason,
+      timestamp: Date.now(),
+    });
+    this.persistState();
   }
 
   private scanBreakoutsAndAutoExecute(now: number): void {
@@ -727,6 +949,24 @@ export class ScalpingEngine {
         state.patterns1m,
         this.riskSettings.activeStrategy
       );
+
+      // Update live auto-strategy regime decision for watched symbols
+      if (
+        this.riskSettings.activeStrategy === 'auto_adaptive' &&
+        (!this.activeStrategyDecision || now - this.activeStrategyDecision.decidedAt > 6_000 || evalResult)
+      ) {
+        const chosen = chooseRegimeStrategy(state.indicators1m, state.lastPrice);
+        this.activeStrategyDecision = {
+          symbol: sym,
+          selectedStrategy: evalResult ? evalResult.strategy : chosen.strategy,
+          strategyLabel: evalResult ? evalResult.strategyLabel : chosen.label,
+          regime: chosen.regime,
+          reason: evalResult ? evalResult.reason : chosen.reason,
+          confidence: evalResult ? evalResult.confidence : 0,
+          decidedAt: now,
+        };
+      }
+
       if (!evalResult) continue;
 
       const cfg = state.config;
@@ -781,6 +1021,8 @@ export class ScalpingEngine {
       // Check auto-execution eligibility
       const canAutoTrade =
         this.botRunning &&
+        !this.botPaused &&
+        !this.circuitBreakerTripped &&
         this.positions.length < this.riskSettings.maxConcurrentTrades &&
         !hasConflict &&
         evalResult.confidence >= this.riskSettings.minConfidence &&
@@ -1259,6 +1501,8 @@ export class ScalpingEngine {
       if (this.mt5Commands.length > 100) this.mt5Commands.pop();
     }
 
+    this.lastActionText = `Opened ${position.side} ${position.lotSize.toFixed(2)} ${position.symbol} @ ${entry}`;
+    this.lastActionLatencyMs = latencyMs;
     this.emit('trade_open', position);
     return position;
   }
@@ -1320,6 +1564,17 @@ export class ScalpingEngine {
       });
     }
 
+    if (netPnl < 0 && reason !== 'CIRCUIT_BREAKER') {
+      this.consecutiveLosses += 1;
+      if (this.consecutiveLosses > this.maxConsecutiveLossesHit) {
+        this.maxConsecutiveLossesHit = this.consecutiveLosses;
+      }
+    } else if (netPnl >= 0) {
+      this.consecutiveLosses = 0;
+    }
+    this.lastActionText = `Closed ${trade.side} ${trade.lotSize.toFixed(2)} ${trade.symbol} (${netPnl >= 0 ? '+' : ''}$${netPnl.toFixed(2)})`;
+    this.lastActionLatencyMs = trade.executionLatencyMs;
+
     this.emit('trade_close', trade);
     this.persistState();
     return trade;
@@ -1352,11 +1607,32 @@ export class ScalpingEngine {
   }
 
   public setBotRunning(running: boolean): AccountSnapshot {
-    if (running && this.circuitBreakerTripped) {
-      this.circuitBreakerTripped = false;
-      this.circuitBreakerReason = null;
+    if (running) {
+      if (this.circuitBreakerTripped) {
+        this.circuitBreakerTripped = false;
+        this.circuitBreakerReason = null;
+        this.consecutiveLosses = 0;
+      }
+      this.botPaused = false;
+      if (!this.botRunning) {
+        this.sessionStartedAt = Date.now();
+      }
+    } else {
+      this.botPaused = false;
     }
     this.botRunning = running;
+    this.lastActionText = running ? 'Auto-scalping started' : 'Bot stopped by user';
+    this.persistState();
+    return this.computeAccountSnapshot();
+  }
+
+  public setBotPaused(paused: boolean): AccountSnapshot {
+    if (!this.botRunning) {
+      this.botPaused = false;
+      return this.computeAccountSnapshot();
+    }
+    this.botPaused = paused;
+    this.lastActionText = paused ? 'New entries paused (monitoring open trades)' : 'Bot resumed';
     this.persistState();
     return this.computeAccountSnapshot();
   }
@@ -1366,8 +1642,14 @@ export class ScalpingEngine {
     this.balance = this.riskSettings.accountBalance;
     this.startingBalance = this.riskSettings.accountBalance;
     this.closedTrades = [];
+    this.consecutiveLosses = 0;
+    this.maxConsecutiveLossesHit = 0;
+    this.lastCollectiveCycleAt = 0;
+    this.botPaused = false;
+    this.sessionStartedAt = Date.now();
     this.circuitBreakerTripped = false;
     this.circuitBreakerReason = null;
+    this.lastActionText = 'Session reset and ready';
     this.equityCurve = [{ time: Date.now(), equity: this.balance, balance: this.balance }];
     this.persistState();
     return this.getSnapshot();
@@ -1407,8 +1689,18 @@ export class ScalpingEngine {
     if (typeof patch.maxConcurrentTrades === 'number' && Number.isFinite(patch.maxConcurrentTrades)) {
       next.maxConcurrentTrades = Math.max(1, Math.min(100, Math.round(patch.maxConcurrentTrades)));
     }
+    if (typeof patch.lossGuardEnabled === 'boolean') next.lossGuardEnabled = patch.lossGuardEnabled;
     if (typeof patch.maxDailyLossUsd === 'number' && Number.isFinite(patch.maxDailyLossUsd)) {
-      next.maxDailyLossUsd = Math.max(0, Math.min(10_000_000, patch.maxDailyLossUsd));
+      next.maxDailyLossUsd = Math.max(0, Math.min(10_000_000, Math.round(patch.maxDailyLossUsd * 100) / 100));
+    }
+    if (typeof patch.maxConsecutiveLosses === 'number' && Number.isFinite(patch.maxConsecutiveLosses)) {
+      next.maxConsecutiveLosses = Math.max(0, Math.min(100, Math.round(patch.maxConsecutiveLosses)));
+    }
+    if (typeof patch.maxDrawdownPct === 'number' && Number.isFinite(patch.maxDrawdownPct)) {
+      next.maxDrawdownPct = Math.max(0, Math.min(100, Math.round(patch.maxDrawdownPct * 10) / 10));
+    }
+    if (typeof patch.autoFlattenOnLossLimit === 'boolean') {
+      next.autoFlattenOnLossLimit = patch.autoFlattenOnLossLimit;
     }
     if (typeof patch.dailyProfitTargetUsd === 'number' && Number.isFinite(patch.dailyProfitTargetUsd)) {
       next.dailyProfitTargetUsd = Math.max(0, Math.min(10_000_000, patch.dailyProfitTargetUsd));
@@ -1432,6 +1724,15 @@ export class ScalpingEngine {
       next.quickProfitUsd = Math.max(0.01, Math.min(1_000_000, Math.round(patch.quickProfitUsd * 100) / 100));
     }
     if (typeof patch.fastCycleEnabled === 'boolean') next.fastCycleEnabled = patch.fastCycleEnabled;
+    if (typeof patch.collectiveProfitEnabled === 'boolean') {
+      next.collectiveProfitEnabled = patch.collectiveProfitEnabled;
+    }
+    if (typeof patch.collectiveProfitTargetUsd === 'number' && Number.isFinite(patch.collectiveProfitTargetUsd)) {
+      next.collectiveProfitTargetUsd = Math.max(0.1, Math.min(1_000_000, Math.round(patch.collectiveProfitTargetUsd * 100) / 100));
+    }
+    if (typeof patch.collectiveReopenOnClose === 'boolean') {
+      next.collectiveReopenOnClose = patch.collectiveReopenOnClose;
+    }
     if (Array.isArray(patch.watchedSymbols)) {
       const valid = patch.watchedSymbols
         .filter((s): s is string => typeof s === 'string')
@@ -1995,10 +2296,24 @@ export class ScalpingEngine {
         ? Math.round((this.latencies.reduce((a, b) => a + b, 0) / this.latencies.length) * 10) / 10
         : 6.2;
 
+    const equity = Math.round((this.balance + unrealized) * 100) / 100;
+    // Approximate MT5 used margin (leverage ~1:500 across CFD/Forex/Gold notional exposure)
+    const marginUsed = Math.round(
+      this.positions.reduce((sum, p) => {
+        const inst = this.symbols.get(p.symbol)?.config;
+        const notional = p.entryPrice * p.lotSize * (inst?.contractSize ?? 100);
+        const leverage = inst?.category === 'Crypto' ? 50 : inst?.category === 'Stocks' ? 20 : 500;
+        return sum + notional / leverage;
+      }, 0) * 100
+    ) / 100;
+    const freeMargin = Math.round(Math.max(0, equity - marginUsed) * 100) / 100;
+    const marginLevelPct =
+      marginUsed > 0 ? Math.round((equity / marginUsed) * 10000) / 100 : 0;
+
     return {
       startingBalance: this.startingBalance,
       balance: this.balance,
-      equity: Math.round((this.balance + unrealized) * 100) / 100,
+      equity,
       realizedPnlToday: realized,
       unrealizedPnl: unrealized,
       netPnlToday: netToday,
@@ -2020,6 +2335,16 @@ export class ScalpingEngine {
       maxDrawdownUsd: Math.round(maxDd * 100) / 100,
       avgExecutionLatencyMs: avgLatency,
       botRunning: this.botRunning,
+      botPaused: this.botPaused,
+      sessionStartedAt: this.sessionStartedAt,
+      marginUsed,
+      freeMargin,
+      marginLevelPct,
+      consecutiveLosses: this.consecutiveLosses,
+      maxConsecutiveLossesHit: this.maxConsecutiveLossesHit,
+      lastActionText: this.lastActionText,
+      lastActionLatencyMs: this.lastActionLatencyMs,
+      activeStrategyDecision: this.activeStrategyDecision,
       circuitBreakerTripped: this.circuitBreakerTripped,
       circuitBreakerReason: this.circuitBreakerReason,
       executionMode: this.executionMode,

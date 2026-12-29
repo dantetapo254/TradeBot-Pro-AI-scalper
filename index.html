@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#0b0f17" />
+    <meta name="theme-color" content="#f2f0ec" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
@@ -23,18 +23,21 @@
       (function () {
         try {
           var saved = localStorage.getItem('vortexdesk_theme');
-          if (saved === 'light') {
-            document.documentElement.classList.remove('dark');
-          } else {
-            document.documentElement.classList.add('dark');
+          var theme = saved === 'dark' ? 'obsidian' : saved === 'light' ? 'stone' : (saved || 'stone');
+          if (theme !== 'stone' && theme !== 'paper' && theme !== 'obsidian' && theme !== 'ocean') {
+            theme = 'stone';
           }
+          document.documentElement.setAttribute('data-theme', theme);
+          var isDark = theme === 'obsidian' || theme === 'ocean';
+          document.documentElement.classList.toggle('dark', isDark);
         } catch (e) {
-          document.documentElement.classList.add('dark');
+          document.documentElement.setAttribute('data-theme', 'stone');
+          document.documentElement.classList.remove('dark');
         }
       })();
     </script>
   </head>
-  <body class="bg-slate-50 text-slate-900 dark:bg-[#0b0f17] dark:text-slate-100 antialiased">
+  <body class="bg-[#f2f0ec] text-slate-900 dark:bg-[#0b0f17] dark:text-slate-100 antialiased">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

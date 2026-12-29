@@ -4,6 +4,7 @@ import type {
   IndicatorSnapshot,
   InstrumentConfig,
   OrderSide,
+  SmcSnapshot,
   StrategyId,
 } from '../types/trading';
 
@@ -349,6 +350,8 @@ export function computeIndicators(candles: Candle[]): IndicatorSnapshot {
   else if (score <= -4) trendBias = 'Strong Bearish';
   else if (score <= -2) trendBias = 'Bearish';
 
+  const smc = analyzeSmartMoneyConcepts(candles);
+
   return {
     ema9,
     ema21,
@@ -367,6 +370,238 @@ export function computeIndicators(candles: Candle[]): IndicatorSnapshot {
     macdHist,
     volumeRatio,
     trendBias,
+    smc,
+  };
+}
+
+/**
+ * Smart Money Concepts (SMC / ICT) structure analyzer:
+ * Detects swing highs/lows, Break of Structure (BOS), Change of Character (CHoCH),
+ * Buy/Sell-Side Liquidity Sweeps, Order Blocks (OB), Fair Value Gaps (FVG),
+ * and Premium / Discount equilibrium zones.
+ */
+export function analyzeSmartMoneyConcepts(candles: Candle[]): SmcSnapshot {
+  const fallbackPrice = candles[candles.length - 1]?.close ?? 0;
+  if (candles.length < 18) {
+    return {
+      bias: 'Ranging',
+      structureEvent: 'None',
+      liquiditySweep: 'None',
+      orderBlock: null,
+      fairValueGap: null,
+      zone: 'Equilibrium',
+      rangeHigh: fallbackPrice,
+      rangeLow: fallbackPrice,
+      equilibrium: fallbackPrice,
+    };
+  }
+
+  const recent = candles.slice(-40);
+  const curr = recent[recent.length - 1];
+  const prev = recent[recent.length - 2];
+
+  // Dealing range over last 30 completed bars (excluding active candle for breakout/sweep checks)
+  const lookback = recent.slice(Math.max(0, recent.length - 30), recent.length - 1);
+  let rangeHigh = -Infinity;
+  let rangeLow = Infinity;
+  for (const c of lookback) {
+    if (c.high > rangeHigh) rangeHigh = c.high;
+    if (c.low < rangeLow) rangeLow = c.low;
+  }
+  if (!Number.isFinite(rangeHigh) || !Number.isFinite(rangeLow) || rangeHigh <= rangeLow) {
+    rangeHigh = curr.high;
+    rangeLow = curr.low;
+  }
+  const equilibrium = (rangeHigh + rangeLow) / 2;
+  const rangeSpan = Math.max(rangeHigh - rangeLow, 1e-9);
+  const posInRange = (curr.close - rangeLow) / rangeSpan;
+  const zone: SmcSnapshot['zone'] =
+    posInRange <= 0.42 ? 'Discount' : posInRange >= 0.58 ? 'Premium' : 'Equilibrium';
+
+  // Detect 3-bar pivot swing highs and lows
+  const swingHighs: { idx: number; price: number }[] = [];
+  const swingLows: { idx: number; price: number }[] = [];
+  for (let i = 2; i < recent.length - 2; i++) {
+    const c = recent[i];
+    if (
+      c.high >= recent[i - 1].high &&
+      c.high >= recent[i - 2].high &&
+      c.high >= recent[i + 1].high &&
+      c.high >= recent[i + 2].high
+    ) {
+      swingHighs.push({ idx: i, price: c.high });
+    }
+    if (
+      c.low <= recent[i - 1].low &&
+      c.low <= recent[i - 2].low &&
+      c.low <= recent[i + 1].low &&
+      c.low <= recent[i + 2].low
+    ) {
+      swingLows.push({ idx: i, price: c.low });
+    }
+  }
+
+  const lastSwH = swingHighs[swingHighs.length - 1];
+  const prevSwH = swingHighs[swingHighs.length - 2];
+  const lastSwL = swingLows[swingLows.length - 1];
+  const prevSwL = swingLows[swingLows.length - 2];
+
+  // Prior trend bias from swing structure
+  let priorBias: SmcSnapshot['bias'] = 'Ranging';
+  if (lastSwH && prevSwH && lastSwL && prevSwL) {
+    if (lastSwH.price > prevSwH.price && lastSwL.price > prevSwL.price) priorBias = 'Bullish';
+    else if (lastSwH.price < prevSwH.price && lastSwL.price < prevSwL.price) priorBias = 'Bearish';
+  } else {
+    const midStart = recent[0].close;
+    priorBias = curr.close > midStart * 1.0005 ? 'Bullish' : curr.close < midStart * 0.9995 ? 'Bearish' : 'Ranging';
+  }
+
+  // BOS / CHoCH detection
+  let structureEvent: SmcSnapshot['structureEvent'] = 'None';
+  const refHigh = lastSwH?.price ?? rangeHigh;
+  const refLow = lastSwL?.price ?? rangeLow;
+
+  if (curr.close > refHigh && prev.close <= refHigh) {
+    structureEvent = priorBias === 'Bearish' ? 'CHoCH Bull' : 'BOS Bull';
+  } else if (curr.close < refLow && prev.close >= refLow) {
+    structureEvent = priorBias === 'Bullish' ? 'CHoCH Bear' : 'BOS Bear';
+  } else if (curr.close > refHigh && curr.close > curr.open) {
+    structureEvent = priorBias === 'Bearish' ? 'CHoCH Bull' : 'BOS Bull';
+  } else if (curr.close < refLow && curr.close < curr.open) {
+    structureEvent = priorBias === 'Bullish' ? 'CHoCH Bear' : 'BOS Bear';
+  }
+
+  // Liquidity Sweep detection (wick grabs beyond swing level then closes back inside)
+  let liquiditySweep: SmcSnapshot['liquiditySweep'] = 'None';
+  if (lastSwL && ((curr.low < lastSwL.price && curr.close > lastSwL.price) || (prev.low < lastSwL.price && prev.close > lastSwL.price))) {
+    liquiditySweep = 'SSL Swept';
+  } else if (lastSwH && ((curr.high > lastSwH.price && curr.close < lastSwH.price) || (prev.high > lastSwH.price && prev.close < lastSwH.price))) {
+    liquiditySweep = 'BSL Swept';
+  }
+
+  // Latest unmitigated Fair Value Gap (FVG) in last 14 bars
+  let fairValueGap: SmcSnapshot['fairValueGap'] = null;
+  for (let i = recent.length - 1; i >= Math.max(2, recent.length - 14); i--) {
+    const c1 = recent[i - 2];
+    const c3 = recent[i];
+    if (c3.low > c1.high) {
+      fairValueGap = { type: 'bullish', top: c3.low, bottom: c1.high };
+      break;
+    }
+    if (c3.high < c1.low) {
+      fairValueGap = { type: 'bearish', top: c1.low, bottom: c3.high };
+      break;
+    }
+  }
+
+  // Latest Order Block (last opposing candle prior to strong displacement bar)
+  let orderBlock: SmcSnapshot['orderBlock'] = null;
+  const avgBody =
+    recent.reduce((sum, c) => sum + Math.abs(c.close - c.open), 0) / Math.max(recent.length, 1);
+  for (let i = recent.length - 2; i >= Math.max(1, recent.length - 18); i--) {
+    const disp = recent[i];
+    const ob = recent[i - 1];
+    const dispBody = Math.abs(disp.close - disp.open);
+    if (dispBody < avgBody * 1.35) continue;
+    if (disp.close > disp.open && ob.close < ob.open) {
+      orderBlock = { type: 'bullish', high: ob.high, low: ob.low };
+      break;
+    }
+    if (disp.close < disp.open && ob.close > ob.open) {
+      orderBlock = { type: 'bearish', high: ob.high, low: ob.low };
+      break;
+    }
+  }
+
+  let bias: SmcSnapshot['bias'] = priorBias;
+  if (structureEvent === 'BOS Bull' || structureEvent === 'CHoCH Bull' || liquiditySweep === 'SSL Swept') {
+    bias = 'Bullish';
+  } else if (structureEvent === 'BOS Bear' || structureEvent === 'CHoCH Bear' || liquiditySweep === 'BSL Swept') {
+    bias = 'Bearish';
+  }
+
+  return {
+    bias,
+    structureEvent,
+    liquiditySweep,
+    orderBlock,
+    fairValueGap,
+    zone,
+    rangeHigh,
+    rangeLow,
+    equilibrium,
+  };
+}
+
+export function chooseRegimeStrategy(
+  indicators: IndicatorSnapshot,
+  lastPrice: number
+): { strategy: StrategyId; label: string; regime: string; reason: string } {
+  const smc = indicators.smc;
+  if (
+    smc &&
+    (smc.liquiditySweep !== 'None' ||
+      smc.structureEvent !== 'None' ||
+      (smc.fairValueGap && smc.orderBlock))
+  ) {
+    const parts: string[] = [];
+    if (smc.liquiditySweep !== 'None') parts.push(smc.liquiditySweep);
+    if (smc.structureEvent !== 'None') parts.push(smc.structureEvent);
+    if (smc.orderBlock) parts.push(`${smc.orderBlock.type} OB`);
+    if (smc.fairValueGap) parts.push(`${smc.fairValueGap.type} FVG`);
+    return {
+      strategy: 'smart_money_concepts',
+      label: 'Smart Money (SMC)',
+      regime: `${smc.bias} Structure (${smc.zone})`,
+      reason: `Institutional setup detected: ${parts.join(' + ')}`,
+    };
+  }
+
+  if (indicators.isSqueeze || indicators.bbWidthPct < 0.35) {
+    return {
+      strategy: 'bollinger_squeeze',
+      label: 'BB Squeeze',
+      regime: 'Volatility Compression',
+      reason: `Bollinger bands compressed (${indicators.bbWidthPct.toFixed(2)}%) — priming breakout play`,
+    };
+  }
+
+  if (indicators.rsi14 <= 31 || indicators.rsi14 >= 69) {
+    return {
+      strategy: 'rsi_reversal',
+      label: 'RSI Reversal',
+      regime: indicators.rsi14 <= 31 ? 'Oversold Exhaustion' : 'Overbought Exhaustion',
+      reason: `Stretched RSI (${indicators.rsi14.toFixed(1)}) favoring mean-reversion scalp`,
+    };
+  }
+
+  const alignedUp = indicators.ema9 > indicators.ema21 && indicators.ema21 > indicators.ema50;
+  const alignedDown = indicators.ema9 < indicators.ema21 && indicators.ema21 < indicators.ema50;
+  const emaGap = Math.abs(indicators.ema9 - indicators.ema21) / Math.max(lastPrice, 1e-6);
+
+  if (indicators.volumeRatio >= 1.28) {
+    return {
+      strategy: 'vwap_breakout',
+      label: 'VWAP Breakout',
+      regime: 'Volume Expansion',
+      reason: `Relative volume surged ${indicators.volumeRatio.toFixed(2)}x near VWAP`,
+    };
+  }
+
+  if ((alignedUp || alignedDown) && emaGap > 0.0004) {
+    return {
+      strategy: 'ema_pullback',
+      label: 'EMA Pullback',
+      regime: alignedUp ? 'Clean Uptrend' : 'Clean Downtrend',
+      reason: `EMA 9/21/50 ribbon aligned (${alignedUp ? 'bullish' : 'bearish'}) — tracking pullbacks`,
+    };
+  }
+
+  return {
+    strategy: 'bidirectional_adaptive',
+    label: 'Dual-Side Adaptive',
+    regime: 'Balanced Range',
+    reason: 'Mixed ribbon flow — scanning both sides with tight break-even locks',
   };
 }
 
@@ -403,9 +638,88 @@ export function evaluateScalpSignal(
       : null;
 
   const candidates: StrategyEvaluation[] = [];
+  const isAuto = activeStrategy === 'auto_adaptive';
+  const smc = indicators.smc ?? analyzeSmartMoneyConcepts(candles);
+
+  // -1. Smart Money Concepts (SMC / ICT): Liquidity Sweeps, BOS/CHoCH, Order Blocks, FVGs, Discount/Premium
+  if (activeStrategy === 'smart_money_concepts' || activeStrategy === 'multi_confluence' || isAuto) {
+    const bullObTouch =
+      smc.orderBlock?.type === 'bullish' &&
+      curr.low <= smc.orderBlock.high * 1.0012 &&
+      curr.close >= smc.orderBlock.low * 0.9985 &&
+      curr.close > curr.open;
+    const bearObTouch =
+      smc.orderBlock?.type === 'bearish' &&
+      curr.high >= smc.orderBlock.low * 0.9988 &&
+      curr.close <= smc.orderBlock.high * 1.0015 &&
+      curr.close < curr.open;
+    const bullFvgFill =
+      smc.fairValueGap?.type === 'bullish' &&
+      curr.low <= smc.fairValueGap.top &&
+      curr.close > smc.fairValueGap.bottom &&
+      curr.close > curr.open;
+    const bearFvgFill =
+      smc.fairValueGap?.type === 'bearish' &&
+      curr.high >= smc.fairValueGap.bottom &&
+      curr.close < smc.fairValueGap.top &&
+      curr.close < curr.open;
+
+    const bullStructure =
+      smc.liquiditySweep === 'SSL Swept' ||
+      smc.structureEvent === 'BOS Bull' ||
+      smc.structureEvent === 'CHoCH Bull';
+    const bearStructure =
+      smc.liquiditySweep === 'BSL Swept' ||
+      smc.structureEvent === 'BOS Bear' ||
+      smc.structureEvent === 'CHoCH Bear';
+
+    if ((bullStructure || bullObTouch || bullFvgFill) && smc.zone !== 'Premium' && curr.close >= curr.open) {
+      let conf = 68;
+      const tags: string[] = [];
+      if (smc.liquiditySweep === 'SSL Swept') { conf += 10; tags.push('SSL sweep'); }
+      if (smc.structureEvent === 'BOS Bull' || smc.structureEvent === 'CHoCH Bull') {
+        conf += 9;
+        tags.push(smc.structureEvent);
+      }
+      if (bullObTouch) { conf += 7; tags.push('Bull OB'); }
+      if (bullFvgFill) { conf += 6; tags.push('FVG fill'); }
+      if (smc.zone === 'Discount') { conf += 5; tags.push('Discount'); }
+      if (recentPattern?.bias === 'bullish') conf += 4;
+      candidates.push({
+        side: 'BUY',
+        confidence: Math.min(97, conf),
+        strategy: 'smart_money_concepts',
+        strategyLabel: 'Smart Money (SMC)',
+        patternName: recentPattern?.name ?? (tags[0] || null),
+        reason: `SMC bullish entry: ${tags.length > 0 ? tags.join(' + ') : 'Demand structure'}`,
+      });
+    }
+
+    if ((bearStructure || bearObTouch || bearFvgFill) && smc.zone !== 'Discount' && curr.close <= curr.open) {
+      let conf = 68;
+      const tags: string[] = [];
+      if (smc.liquiditySweep === 'BSL Swept') { conf += 10; tags.push('BSL sweep'); }
+      if (smc.structureEvent === 'BOS Bear' || smc.structureEvent === 'CHoCH Bear') {
+        conf += 9;
+        tags.push(smc.structureEvent);
+      }
+      if (bearObTouch) { conf += 7; tags.push('Bear OB'); }
+      if (bearFvgFill) { conf += 6; tags.push('FVG fill'); }
+      if (smc.zone === 'Premium') { conf += 5; tags.push('Premium'); }
+      if (recentPattern?.bias === 'bearish') conf += 4;
+      candidates.push({
+        side: 'SELL',
+        confidence: Math.min(97, conf),
+        strategy: 'smart_money_concepts',
+        strategyLabel: 'Smart Money (SMC)',
+        patternName: recentPattern?.name ?? (tags[0] || null),
+        reason: `SMC bearish entry: ${tags.length > 0 ? tags.join(' + ') : 'Supply structure'}`,
+      });
+    }
+  }
 
   // 0. Dual-Side Regime Adaptive (scalps both BUY & SELL depending on trend or range regime)
-  if (activeStrategy === 'bidirectional_adaptive') {
+  if (activeStrategy === 'bidirectional_adaptive' || isAuto) {
     const spreadBand = Math.abs(indicators.ema9 - indicators.ema21) / Math.max(curr.close, 1);
     const isTrendingUp = indicators.ema9 > indicators.ema21 && indicators.ema21 > indicators.ema50;
     const isTrendingDown = indicators.ema9 < indicators.ema21 && indicators.ema21 < indicators.ema50;
@@ -528,7 +842,7 @@ export function evaluateScalpSignal(
   }
 
   // 1. EMA 9/21 Trend Pullback
-  if (activeStrategy === 'ema_pullback' || activeStrategy === 'multi_confluence') {
+  if (activeStrategy === 'ema_pullback' || activeStrategy === 'multi_confluence' || isAuto) {
     const bullishTrend = indicators.ema9 > indicators.ema21 && indicators.ema21 >= indicators.ema50 * 0.9994;
     const bearishTrend = indicators.ema9 < indicators.ema21 && indicators.ema21 <= indicators.ema50 * 1.0006;
 
@@ -589,7 +903,7 @@ export function evaluateScalpSignal(
   }
 
   // 2. VWAP Momentum Breakout
-  if (activeStrategy === 'vwap_breakout' || activeStrategy === 'multi_confluence') {
+  if (activeStrategy === 'vwap_breakout' || activeStrategy === 'multi_confluence' || isAuto) {
     const reclaimedVwap = prev.close <= indicators.vwap && curr.close > indicators.vwap;
     const lostVwap = prev.close >= indicators.vwap && curr.close < indicators.vwap;
     const highVol = indicators.volumeRatio >= 1.12;
@@ -624,7 +938,7 @@ export function evaluateScalpSignal(
   }
 
   // 3. RSI Exhaustion & Reversal
-  if (activeStrategy === 'rsi_reversal' || activeStrategy === 'multi_confluence') {
+  if (activeStrategy === 'rsi_reversal' || activeStrategy === 'multi_confluence' || isAuto) {
     const oversoldBounce =
       indicators.rsi14 <= 34 &&
       (curr.close > curr.open || recentPattern?.bias === 'bullish') &&
@@ -665,7 +979,7 @@ export function evaluateScalpSignal(
   }
 
   // 4. Bollinger Volatility Squeeze Breakout
-  if (activeStrategy === 'bollinger_squeeze' || activeStrategy === 'multi_confluence') {
+  if (activeStrategy === 'bollinger_squeeze' || activeStrategy === 'multi_confluence' || isAuto) {
     const recentHigh = Math.max(prev.high, prev2.high);
     const recentLow = Math.min(prev.low, prev2.low);
     const breakUp = curr.close > recentHigh && curr.close > indicators.bbMiddle;
@@ -702,17 +1016,33 @@ export function evaluateScalpSignal(
 
   if (candidates.length === 0) return null;
 
+  // In auto_adaptive mode, boost the candidate whose strategy matches the detected market regime
+  if (isAuto) {
+    const preferred = chooseRegimeStrategy(indicators, curr.close);
+    for (const c of candidates) {
+      if (c.strategy === preferred.strategy) {
+        c.confidence = Math.min(98, c.confidence + 5);
+      }
+    }
+  }
+
   // Pick strongest candidate; boost slightly for multi-confluence agreement
   candidates.sort((a, b) => b.confidence - a.confidence);
   const top = candidates[0];
   const sameDirectionCount = candidates.filter((c) => c.side === top.side).length;
-  if (activeStrategy === 'multi_confluence' && sameDirectionCount >= 2) {
+  if ((activeStrategy === 'multi_confluence' || isAuto) && sameDirectionCount >= 2) {
     return {
       ...top,
-      confidence: Math.min(97, top.confidence + 6),
-      strategy: 'multi_confluence',
-      strategyLabel: `Confluence (${sameDirectionCount}x)`,
-      reason: `${top.reason} + ${sameDirectionCount - 1} confirming signal`,
+      confidence: Math.min(97, top.confidence + 4),
+      strategy: isAuto ? top.strategy : 'multi_confluence',
+      strategyLabel: isAuto ? `Auto · ${top.strategyLabel}` : `Confluence (${sameDirectionCount}x)`,
+      reason: `${top.reason} (${sameDirectionCount}x aligned)`,
+    };
+  }
+  if (isAuto) {
+    return {
+      ...top,
+      strategyLabel: `Auto · ${top.strategyLabel}`,
     };
   }
   return top;
