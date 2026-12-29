@@ -1,15 +1,18 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   ArrowDownRight,
   ArrowUpRight,
   Brain,
+  Cable,
   Loader2,
+  SlidersHorizontal,
   X,
 } from 'lucide-react';
 import { CandlestickChart } from './CandlestickChart';
 import { EquityCurveChart } from './EquityCurveChart';
+import { BrokerLogo } from './BrokerLogo';
 import { INSTRUMENT_MAP, STRATEGY_MAP } from '../lib/instruments';
-import { formatAgo, formatPrice, formatUsd } from '../lib/format';
+import { formatAgo, formatPrice, formatTime, formatUsd } from '../lib/format';
 import type {
   AiAnalysisResponse,
   BotSnapshot,
@@ -42,6 +45,8 @@ interface DashboardViewProps {
   onClosePosition: (id: string) => Promise<void>;
   onFlattenAll: () => Promise<void>;
   onOpenScanner: () => void;
+  onOpenMt5: () => void;
+  onOpenStrategies: () => void;
 }
 
 const TIMEFRAMES: Timeframe[] = ['15s', '1m', '5m', '15m'];
@@ -62,11 +67,18 @@ export function DashboardView({
   onClosePosition,
   onFlattenAll,
   onOpenScanner,
+  onOpenMt5,
+  onOpenStrategies,
 }: DashboardViewProps) {
-  const [lotSize, setLotSize] = useState('0.50');
+  const { account, ticks, positions, signals, riskSettings, equityCurve, mt5 } = snapshot;
+  const [lotSize, setLotSize] = useState(() => Number(riskSettings.fixedLotSize || 0.1).toFixed(2));
   const [customSl, setCustomSl] = useState('');
   const [customTp, setCustomTp] = useState('');
   const [executing, setExecuting] = useState<OrderSide | null>(null);
+
+  useEffect(() => {
+    setLotSize(Number(riskSettings.fixedLotSize || 0.1).toFixed(2));
+  }, [riskSettings.fixedLotSize]);
 
   // Indicator toggles
   const [showEma9, setShowEma9] = useState(true);
@@ -76,10 +88,13 @@ export function DashboardView({
   const [showBollinger, setShowBollinger] = useState(false);
   const [showPatterns, setShowPatterns] = useState(true);
 
-  const { account, ticks, positions, signals, riskSettings, equityCurve } = snapshot;
-  const activeTick = ticks.find((t) => t.symbol === selectedSymbol);
-  const inst = INSTRUMENT_MAP[selectedSymbol];
+  const activeTick = ticks.find((t) => t.symbol === selectedSymbol) || ticks[0];
+  const dynamicInst = snapshot.instruments?.find((i) => i.symbol === selectedSymbol);
+  const inst = dynamicInst || INSTRUMENT_MAP[selectedSymbol];
   const strategyMeta = STRATEGY_MAP[riskSettings.activeStrategy];
+  const watchedSet = new Set(riskSettings.watchedSymbols);
+  const switcherTicks = ticks.filter((t) => watchedSet.has(t.symbol));
+  const visibleTicks = switcherTicks.length > 0 ? switcherTicks : ticks.slice(0, 10);
 
   const handleManual = async (side: OrderSide) => {
     const lots = Number(lotSize);
@@ -132,20 +147,293 @@ export function DashboardView({
 
   const matchingAi = aiAnalysis && aiAnalysis.symbol === selectedSymbol ? aiAnalysis : null;
 
+  // Clean, simplified LIVE-ONLY MT5 Terminal (no sandbox PnL, no simulated trades, no clutter)
+  if (account.executionMode === 'mt5_live') {
+    const canSendLive = mt5.connected && mt5.accountMatched !== false;
+    return (
+      <div className="space-y-4">
+        {/* Live Broker Account Bar */}
+        <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f141f] p-4 flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-3 min-w-0">
+            <BrokerLogo brokerId={mt5.selectedBrokerId} name={mt5.selectedBrokerName} size="lg" />
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="text-sm font-semibold text-slate-900 dark:text-white">
+                  {mt5.selectedBrokerName}
+                </span>
+                <span className="text-xs font-mono text-slate-500 dark:text-slate-400">
+                  {mt5.accountLogin || mt5.expectedAccountLogin || 'No login linked'} ·{' '}
+                  {mt5.brokerServer || mt5.expectedBrokerServer || mt5.selectedBrokerServer}
+                </span>
+                <span
+                  className={`inline-flex items-center gap-1.5 text-[11px] font-semibold ${
+                    canSendLive
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-amber-600 dark:text-amber-400'
+                  }`}
+                >
+                  <span className={`w-1.5 h-1.5 rounded-full ${canSendLive ? 'bg-emerald-500' : 'bg-amber-500'}`} />
+                  {mt5.accountMatched === false
+                    ? 'Account Mismatch'
+                    : mt5.connected
+                      ? 'Live MT5 Ready'
+                      : 'Awaiting EA Heartbeat'}
+                </span>
+              </div>
+              <div className="mt-1 text-xs font-mono tabular-nums text-slate-600 dark:text-slate-300 flex flex-wrap gap-x-4 gap-y-0.5">
+                <span>Balance: {mt5.accountBalance !== null ? formatUsd(mt5.accountBalance) : '—'}</span>
+                <span>Equity: {mt5.accountEquity !== null ? formatUsd(mt5.accountEquity) : '—'}</span>
+                <span>Leverage: {mt5.accountLeverage || '—'}</span>
+                <span>
+                  Sizing: {riskSettings.sizingMode === 'fixed' ? `${Number(riskSettings.fixedLotSize).toFixed(2)} lots` : `${riskSettings.riskPerTradePct}% risk`}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0 text-xs">
+            <button
+              onClick={onOpenStrategies}
+              className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 px-3 py-1.5 font-medium text-slate-700 dark:text-slate-200 whitespace-nowrap"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+              Lots &amp; Pairs
+            </button>
+            <button
+              onClick={onOpenMt5}
+              className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 px-3 py-1.5 font-medium text-slate-700 dark:text-slate-200 whitespace-nowrap"
+            >
+              <Cable className="w-3.5 h-3.5" />
+              Bridge Setup
+            </button>
+          </div>
+        </div>
+
+        {/* User's Auto-Traded Symbol Switcher */}
+        <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+          {visibleTicks.map((t) => {
+            const active = t.symbol === selectedSymbol;
+            return (
+              <button
+                key={t.symbol}
+                onClick={() => onSelectSymbol(t.symbol)}
+                className={`px-3 py-1.5 rounded-md border text-xs font-medium whitespace-nowrap shrink-0 flex items-center gap-2 transition-colors ${
+                  active
+                    ? 'border-emerald-500 bg-emerald-50 text-slate-900 dark:bg-emerald-950/35 dark:text-white'
+                    : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f141f] text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                <span className="font-semibold">{t.symbol}</span>
+                <span className="font-mono tabular-nums">{formatPrice(t.last, t.symbol)}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Simple Live Chart + Direct MT5 Order Ticket */}
+        <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-stretch">
+          <div className="xl:col-span-8 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f141f] overflow-hidden flex flex-col">
+            <div className="px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+              <div className="flex items-baseline gap-2">
+                <span className="text-sm font-semibold text-slate-900 dark:text-white">{selectedSymbol}</span>
+                {activeTick && (
+                  <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                    {formatPrice(activeTick.last, selectedSymbol)} · {activeTick.indicators.trendBias}
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-1 p-0.5 rounded bg-slate-100 dark:bg-slate-800">
+                {TIMEFRAMES.map((tf) => (
+                  <button
+                    key={tf}
+                    onClick={() => onChangeTimeframe(tf)}
+                    className={`px-2 py-1 text-[11px] font-medium rounded ${
+                      timeframe === tf ? 'bg-white dark:bg-slate-950 text-slate-900 dark:text-white' : 'text-slate-500'
+                    }`}
+                  >
+                    {tf}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="flex-1 min-h-[340px]">
+              {chart && chart.candles.length > 0 ? (
+                <CandlestickChart
+                  candles={chart.candles}
+                  patterns={chart.patterns}
+                  digits={chart.instrument.digits}
+                  symbol={selectedSymbol}
+                  positions={[]}
+                  aiAnalysis={aiAnalysis}
+                  darkMode={darkMode}
+                  showEma9={showEma9}
+                  showEma21={showEma21}
+                  showEma50={showEma50}
+                  showVwap={showVwap}
+                  showBollinger={showBollinger}
+                  showPatterns={showPatterns}
+                />
+              ) : (
+                <div className="h-[340px] flex items-center justify-center text-xs text-slate-500">
+                  Loading {selectedSymbol}...
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="xl:col-span-4 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f141f] p-5 flex flex-col justify-between gap-4">
+            <div className="space-y-4">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-white">Direct MT5 Order</h3>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                  Routes straight to <span className="font-mono">{mt5.selectedBrokerName}</span>. Zero sandbox simulation.
+                </p>
+              </div>
+
+              {activeTick && (
+                <div className="grid grid-cols-2 gap-2 text-center">
+                  <div className="rounded border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/60 py-2">
+                    <div className="text-[10px] text-slate-500">Bid (Sell)</div>
+                    <div className="text-sm font-mono font-semibold tabular-nums text-rose-600 dark:text-rose-400">
+                      {formatPrice(activeTick.bid, selectedSymbol)}
+                    </div>
+                  </div>
+                  <div className="rounded border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/60 py-2">
+                    <div className="text-[10px] text-slate-500">Ask (Buy)</div>
+                    <div className="text-sm font-mono font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
+                      {formatPrice(activeTick.ask, selectedSymbol)}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              <div className="grid grid-cols-3 gap-2 text-xs">
+                <label className="block">
+                  <span className="text-[11px] text-slate-500 block mb-1">Lots</span>
+                  <input
+                    type="number"
+                    min="0.001"
+                    max="500"
+                    step="any"
+                    value={lotSize}
+                    onChange={(e) => setLotSize(e.target.value)}
+                    className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-2 font-mono tabular-nums text-slate-900 dark:text-white"
+                  />
+                </label>
+                <label className="block">
+                  <span className="text-[11px] text-slate-500 block mb-1">SL</span>
+                  <input
+                    type="number"
+                    step="any"
+                    placeholder="Auto"
+                    value={customSl}
+                    onChange={(e) => setCustomSl(e.target.value)}
+                    className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-2 font-mono tabular-nums text-slate-900 dark:text-white"
+                  />
+                </label>
+                <label className="block">
+                  <span className="text-[11px] text-slate-500 block mb-1">TP</span>
+                  <input
+                    type="number"
+                    step="any"
+                    placeholder="Auto"
+                    value={customTp}
+                    onChange={(e) => setCustomTp(e.target.value)}
+                    className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-2 font-mono tabular-nums text-slate-900 dark:text-white"
+                  />
+                </label>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  onClick={() => handleManual('SELL')}
+                  disabled={executing !== null || !canSendLive}
+                  className="flex items-center justify-center gap-1.5 rounded-md bg-rose-600 hover:bg-rose-700 disabled:opacity-45 text-white py-2.5 px-3 text-xs font-semibold transition-colors"
+                >
+                  <ArrowDownRight className="w-4 h-4" />
+                  Sell Live
+                </button>
+                <button
+                  onClick={() => handleManual('BUY')}
+                  disabled={executing !== null || !canSendLive}
+                  className="flex items-center justify-center gap-1.5 rounded-md bg-emerald-600 hover:bg-emerald-700 disabled:opacity-45 text-white py-2.5 px-3 text-xs font-semibold transition-colors"
+                >
+                  <ArrowUpRight className="w-4 h-4" />
+                  Buy Live
+                </button>
+              </div>
+
+              {!canSendLive && (
+                <p className="text-[11px] text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/60 rounded px-2.5 py-2">
+                  {mt5.accountMatched === false
+                    ? mt5.accountMismatchMessage || 'Connected EA does not match your linked account.'
+                    : 'Waiting for your MT5 Expert Advisor heartbeat before sending live orders.'}
+                </p>
+              )}
+            </div>
+
+            <div className="pt-3 border-t border-slate-100 dark:border-slate-800 text-[11px] text-slate-500 dark:text-slate-400">
+              Auto Strategy: <strong className="text-slate-800 dark:text-slate-200">{strategyMeta?.shortName}</strong> ·{' '}
+              {visibleTicks.length} pair(s) enabled
+            </div>
+          </div>
+        </div>
+
+        {/* Live MT5 Command Log (No fake sandbox trades) */}
+        <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f141f] overflow-hidden">
+          <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-white">Live MT5 Orders &amp; Queue</h3>
+            <span className="text-xs font-mono text-slate-500 dark:text-slate-400">
+              {mt5.pendingCommands} pending
+            </span>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs">
+              <thead>
+                <tr className="border-b border-slate-100 dark:border-slate-800 text-slate-500 text-left">
+                  <th className="px-4 py-2 font-medium">Time</th>
+                  <th className="px-3 py-2 font-medium">Action</th>
+                  <th className="px-3 py-2 font-medium">Symbol</th>
+                  <th className="px-3 py-2 font-medium">Lots</th>
+                  <th className="px-3 py-2 font-medium">Status</th>
+                  <th className="px-4 py-2 font-medium text-right">Broker Reply</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/60">
+                {mt5.recentCommands.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="px-4 py-8 text-center text-slate-500 dark:text-slate-400">
+                      No live orders sent yet. Connect your MT5 EA to execute orders straight on your brokerage account.
+                    </td>
+                  </tr>
+                ) : (
+                  mt5.recentCommands.map((cmd) => (
+                    <tr key={cmd.id}>
+                      <td className="px-4 py-2 font-mono tabular-nums text-slate-500">{formatTime(cmd.createdAt)}</td>
+                      <td className={`px-3 py-2 font-semibold ${cmd.side === 'BUY' ? 'text-emerald-600 dark:text-emerald-400' : cmd.side === 'SELL' ? 'text-rose-600 dark:text-rose-400' : 'text-slate-800 dark:text-slate-200'}`}>
+                        {cmd.type} {cmd.side || ''}
+                      </td>
+                      <td className="px-3 py-2 font-mono text-slate-800 dark:text-slate-200">{cmd.symbol}</td>
+                      <td className="px-3 py-2 font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                        {cmd.lotSize ? cmd.lotSize.toFixed(2) : '—'}
+                      </td>
+                      <td className="px-3 py-2 capitalize font-medium text-slate-700 dark:text-slate-200">{cmd.status}</td>
+                      <td className="px-4 py-2 text-right text-slate-500 dark:text-slate-400">
+                        {cmd.brokerMessage || (cmd.mt5Ticket ? `#${cmd.mt5Ticket}` : 'Waiting')}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-5">
-      {/* Circuit Breaker Alert Banner */}
-      {account.circuitBreakerTripped && account.circuitBreakerReason && (
-        <div className="rounded-lg border border-amber-300 dark:border-amber-700/60 bg-amber-50 dark:bg-amber-950/30 px-4 py-3 text-sm text-amber-900 dark:text-amber-200 flex items-center justify-between gap-4">
-          <span>
-            <strong className="font-semibold">Protection Triggered:</strong> {account.circuitBreakerReason}
-          </span>
-          <span className="text-xs font-mono text-amber-700 dark:text-amber-300 whitespace-nowrap shrink-0">
-            Click Resume Bot to re-arm
-          </span>
-        </div>
-      )}
-
       {/* KPI Strip — 4 crisp flat stat panels */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
         <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f141f] p-4">
@@ -154,7 +442,7 @@ export function DashboardView({
             {formatUsd(account.equity)}
           </div>
           <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-            Balance {formatUsd(account.balance)} · {account.executionMode === 'mt5_live' ? 'MT5 Live' : 'Paper'}
+            Balance {formatUsd(account.balance)} · Paper Sandbox
           </div>
         </div>
 
@@ -200,7 +488,7 @@ export function DashboardView({
 
       {/* Horizontal Symbol Switcher Bar */}
       <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
-        {ticks.slice(0, 10).map((t) => {
+        {visibleTicks.map((t) => {
           const active = t.symbol === selectedSymbol;
           const up = t.changePct >= 0;
           return (
@@ -346,7 +634,7 @@ export function DashboardView({
             <div className="flex items-center justify-between mb-3">
               <h3 className="text-sm font-semibold text-slate-900 dark:text-white">Quick Execution</h3>
               <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
-                {inst?.mt5Symbol} · {account.executionMode === 'mt5_live' ? 'MT5 Route' : 'Instant Sim'}
+                {inst?.mt5Symbol} · Paper Sim
               </span>
             </div>
 
@@ -372,9 +660,9 @@ export function DashboardView({
                 <span className="text-[11px] text-slate-500 dark:text-slate-400 block mb-1">Lots</span>
                 <input
                   type="number"
-                  min="0.01"
-                  max="50"
-                  step="0.05"
+                  min="0.001"
+                  max="500"
+                  step="any"
                   value={lotSize}
                   onChange={(e) => setLotSize(e.target.value)}
                   className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1.5 text-xs font-mono tabular-nums text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-sky-500"

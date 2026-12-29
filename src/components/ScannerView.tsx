@@ -29,6 +29,7 @@ interface ScannerViewProps {
     takeProfit?: number;
     strategyLabel?: string;
   }) => Promise<void>;
+  apiFetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 }
 
 const CATEGORIES: Array<'All' | AssetCategory> = ['All', 'Stocks', 'Indices', 'Forex', 'Commodities', 'Crypto'];
@@ -39,6 +40,7 @@ export function ScannerView({
   onTogglePush,
   onInspectSymbol,
   onExecuteSignal,
+  apiFetch,
 }: ScannerViewProps) {
   const [category, setCategory] = useState<'All' | AssetCategory>('All');
   const [search, setSearch] = useState('');
@@ -68,7 +70,7 @@ export function ScannerView({
     setScanLoading(true);
     setScanError(null);
     try {
-      const res = await fetch('/api/ai/scan-market', { method: 'POST' });
+      const res = await apiFetch('/api/ai/scan-market', { method: 'POST' });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'AI scan failed.');
       setAiScan(data as AiScanResult);

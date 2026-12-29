@@ -50,6 +50,40 @@
   background: rgba(148, 163, 184, 0.6);
 }
 
+@keyframes topbar-toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(-8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.topbar-toast-in {
+  animation: topbar-toast-in 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@keyframes wa-notif-in {
+  0% {
+    opacity: 0;
+    transform: translateY(-18px) scale(0.96);
+  }
+  65% {
+    opacity: 1;
+    transform: translateY(3px) scale(1.01);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.wa-notif-in {
+  animation: wa-notif-in 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

@@ -12,7 +12,7 @@ export type StrategyId =
 
 export type ExecutionMode = 'paper' | 'mt5_live';
 
-export type AssetCategory = 'Stocks' | 'Indices' | 'Forex' | 'Commodities' | 'Crypto';
+export type AssetCategory = 'Stocks' | 'Indices' | 'Forex' | 'Commodities' | 'Crypto' | 'Synthetics';
 
 export interface InstrumentConfig {
   symbol: string;
@@ -167,6 +167,9 @@ export interface RiskSettings {
   activeStrategy: StrategyId;
   autoCloseOnReversal: boolean;
   allowHedging: boolean;
+  quickProfitEnabled: boolean;
+  quickProfitUsd: number;
+  fastCycleEnabled: boolean;
   watchedSymbols: string[];
 }
 
@@ -210,6 +213,8 @@ export interface Mt5OrderCommand {
   price?: number;
   stopLoss?: number;
   takeProfit?: number;
+  slDistance?: number;
+  tpDistance?: number;
   positionId?: string;
   mt5Ticket?: number | null;
   strategy?: string;
@@ -225,6 +230,10 @@ export interface Mt5BridgeStatus {
   mode: ExecutionMode;
   accountLogin: string | null;
   brokerServer: string | null;
+  expectedAccountLogin: string | null;
+  expectedBrokerServer: string | null;
+  accountMatched: boolean | null;
+  accountMismatchMessage: string | null;
   accountEquity: number | null;
   accountBalance: number | null;
   accountLeverage: string | null;
@@ -241,6 +250,10 @@ export interface Mt5BridgeStatus {
   lastRejectedAt: number | null;
   lastRejectedReason: string | null;
   usingEnvSecret: boolean;
+  tokenLength: number;
+  tokenSource: 'env' | 'generated' | 'rotated' | 'custom';
+  tokenAvailable?: boolean;
+  rotationGraceUntil: number | null;
 }
 
 export interface AccountSnapshot {
@@ -282,6 +295,7 @@ export interface BotSnapshot {
   signals: BreakoutSignal[];
   equityCurve: EquityPoint[];
   mt5: Mt5BridgeStatus;
+  instruments?: InstrumentConfig[];
   serverTime: number;
 }
 

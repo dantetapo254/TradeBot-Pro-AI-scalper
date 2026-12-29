@@ -1,14 +1,18 @@
 import 'dotenv/config';
 import express, { type Request, type Response, type NextFunction } from 'express';
+import http from 'http';
 import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
 import { createServer as createViteServer } from 'vite';
-import { ScalpingEngine } from './server/engine.ts';
+import { EngineRegistry } from './server/engineRegistry.ts';
+import type { ScalpingEngine } from './server/engine.ts';
+import { AuthManager, type ActiveSession } from './server/auth.ts';
 import { generateMql5BridgeScript } from './server/mt5Template.ts';
-import { INSTRUMENT_MAP, STRATEGY_MAP } from './src/lib/instruments.ts';
+import { STRATEGY_MAP } from './src/lib/instruments.ts';
 import type { AiAnalysisResponse, ExecutionMode, OrderSide, StrategyId, Timeframe } from './src/types/trading.ts';
+import type { UserRole } from './src/types/auth.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -29,35 +33,337 @@ function getGeminiClient(): GoogleGenAI | null {
   });
 }
 
-const engine = new ScalpingEngine();
-engine.start();
+const engineRegistry = new EngineRegistry();
+const authManager = new AuthManager();
 
-// Middleware verifying MT5 Expert Advisor outbound token
-function requireMt5Auth(req: Request, res: Response, next: NextFunction): void {
-  const token = req.header('X-MT5-Token');
-  if (!engine.verifyMt5Token(token)) {
-    const reason = token ? 'Token mismatch (X-MT5-Token does not match active server token)' : 'Missing X-MT5-Token header';
-    engine.recordMt5Rejection(reason);
+interface AuthedRequest extends Request {
+  authSession?: ActiveSession;
+  userEngine?: ScalpingEngine;
+  mt5Engine?: ScalpingEngine;
+}
+
+function getUserEngine(req: AuthedRequest): ScalpingEngine {
+  if (!req.userEngine) {
+    req.userEngine = engineRegistry.getOrCreate(req.authSession!.userId);
+  }
+  return req.userEngine;
+}
+
+function extractBearerToken(req: Request): string | undefined {
+  const header = req.headers.authorization;
+  if (typeof header === 'string' && header.toLowerCase().startsWith('bearer ')) {
+    return header.slice(7).trim();
+  }
+  if (typeof req.query.token === 'string' && req.query.token.trim()) {
+    return req.query.token.trim();
+  }
+  return undefined;
+}
+
+function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
+  const session = authManager.verifySession(extractBearerToken(req));
+  if (!session) {
+    res.status(401).json({ error: 'Authentication required. Please sign in.' });
+    return;
+  }
+  req.authSession = session;
+  req.userEngine = engineRegistry.getOrCreate(session.userId);
+  next();
+}
+
+function requireAdmin(req: AuthedRequest, res: Response, next: NextFunction): void {
+  const session = authManager.verifySession(extractBearerToken(req));
+  if (!session) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+  if (session.role !== 'admin') {
+    res.status(403).json({ error: 'Administrator privileges required for this action.' });
+    return;
+  }
+  req.authSession = session;
+  next();
+}
+
+const serverStartedAt = Date.now();
+
+// Case-insensitive header extraction returning trimmed raw token string
+function extractMt5Token(req: Request): string | undefined {
+  for (const [key, value] of Object.entries(req.headers)) {
+    if (key.toLowerCase() === 'x-mt5-token') {
+      if (Array.isArray(value)) return value[0]?.trim();
+      return typeof value === 'string' ? value.trim() : undefined;
+    }
+  }
+  return undefined;
+}
+
+// Public liveness endpoint (reveals zero user account, broker, or token metadata)
+app.get('/api/health', (_req: Request, res: Response) => {
+  res.status(200).json({
+    ok: true,
+    status: 'healthy',
+    uptimeSec: Math.round((Date.now() - serverStartedAt) / 1000),
+    timestamp: Date.now(),
+  });
+});
+
+// Shared auth middleware routing each EA request strictly to its owning user workspace
+function requireMt5Auth(req: AuthedRequest, res: Response, next: NextFunction): void {
+  const rawToken = extractMt5Token(req);
+  const resolved = engineRegistry.resolveEngineByMt5Token(rawToken);
+  if (!resolved.engine) {
+    console.warn('[MT5 Auth 401]', {
+      method: req.method,
+      path: req.path,
+      hasHeader: resolved.hasHeader,
+      tokenLen: resolved.tokenLen,
+      prefix4: resolved.prefix4 || '(none)',
+      failureReason: resolved.failureReason,
+    });
     res.status(401).json({ error: 'Invalid or missing X-MT5-Token header.' });
     return;
   }
+  req.mt5Engine = resolved.engine;
   next();
 }
 
 // ---------------------------------------------------------------------------
-// Live Market & Bot SSE Stream
+// Multi-User Auth, Secret Keys & Single-Device Biometrics
 // ---------------------------------------------------------------------------
-app.get('/api/stream', (req: Request, res: Response) => {
+app.get('/api/auth/status', (_req: Request, res: Response) => {
+  res.json(authManager.getStatus());
+});
+
+app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res: Response) => {
+  const s = req.authSession!;
+  res.json({
+    user: {
+      id: s.userId,
+      displayName: s.displayName,
+      role: s.role,
+      active: true,
+      authMethod: s.authMethod,
+      deviceLabel: s.deviceLabel,
+      deviceBound: s.deviceBound,
+      biometricType:
+        s.authMethod === 'webauthn' || s.authMethod === 'device_key' ? s.authMethod : null,
+      createdAt: Date.now(),
+      lastLoginAt: Date.now(),
+      secretKeyId: null,
+    },
+    expiresAt: s.expiresAt,
+  });
+});
+
+app.post('/api/auth/bootstrap-admin', (req: Request, res: Response) => {
+  try {
+    const body = req.body ?? {};
+    const session = authManager.bootstrapAdmin(String(body.displayName || ''), String(body.password || ''));
+    res.status(201).json(session);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to claim admin account.' });
+  }
+});
+
+app.post('/api/auth/admin-login', (req: Request, res: Response) => {
+  try {
+    const session = authManager.adminLogin(String(req.body?.password || ''));
+    res.json(session);
+  } catch (err) {
+    res.status(401).json({ error: err instanceof Error ? err.message : 'Invalid admin credentials.' });
+  }
+});
+
+app.post('/api/auth/passcode-login', (req: Request, res: Response) => {
+  try {
+    const session = authManager.passcodeLogin(String(req.body?.passcode || ''));
+    res.json(session);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Invalid passcode.';
+    const status = msg.toLowerCase().includes('suspended') || msg.toLowerCase().includes('revoked') ? 403 : 401;
+    res.status(status).json({ error: msg });
+  }
+});
+
+app.post('/api/auth/register-key/challenge', (req: Request, res: Response) => {
+  try {
+    const body = req.body ?? {};
+    const out = authManager.createRegistrationChallenge({
+      secretKey: String(body.secretKey || ''),
+      displayName: String(body.displayName || ''),
+      deviceId: String(body.deviceId || ''),
+      deviceLabel: String(body.deviceLabel || ''),
+    });
+    res.json(out);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Unable to verify secret key.';
+    const status = msg.toLowerCase().includes('another device') ? 403 : 400;
+    res.status(status).json({ error: msg });
+  }
+});
+
+app.post('/api/auth/register-key/verify', (req: Request, res: Response) => {
+  try {
+    const body = req.body ?? {};
+    const session = authManager.verifyRegistration({
+      challengeId: String(body.challengeId || ''),
+      deviceId: String(body.deviceId || ''),
+      biometricType: body.biometricType === 'webauthn' ? 'webauthn' : 'device_key',
+      webauthnCredId: typeof body.webauthnCredId === 'string' ? body.webauthnCredId : undefined,
+      devicePublicKeySpkiBase64:
+        typeof body.devicePublicKeySpkiBase64 === 'string' ? body.devicePublicKeySpkiBase64 : undefined,
+      signatureBase64Url: typeof body.signatureBase64Url === 'string' ? body.signatureBase64Url : undefined,
+    });
+    res.status(201).json(session);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Biometric registration failed.' });
+  }
+});
+
+app.post('/api/auth/biometric-login/challenge', (req: Request, res: Response) => {
+  try {
+    const body = req.body ?? {};
+    const out = authManager.createLoginChallenge({
+      secretKey: String(body.secretKey || ''),
+      deviceId: String(body.deviceId || ''),
+    });
+    res.json(out);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Unable to start biometric sign-in.';
+    const status = msg.toLowerCase().includes('different device') || msg.toLowerCase().includes('revoked') || msg.toLowerCase().includes('suspended') ? 403 : 400;
+    res.status(status).json({ error: msg });
+  }
+});
+
+app.post('/api/auth/biometric-login/verify', (req: Request, res: Response) => {
+  try {
+    const body = req.body ?? {};
+    const session = authManager.verifyLogin({
+      challengeId: String(body.challengeId || ''),
+      deviceId: String(body.deviceId || ''),
+      webauthnCredId: typeof body.webauthnCredId === 'string' ? body.webauthnCredId : undefined,
+      signatureBase64Url: typeof body.signatureBase64Url === 'string' ? body.signatureBase64Url : undefined,
+    });
+    res.json(session);
+  } catch (err) {
+    res.status(401).json({ error: err instanceof Error ? err.message : 'Biometric sign-in failed.' });
+  }
+});
+
+app.post('/api/auth/logout', (req: Request, res: Response) => {
+  authManager.revokeSession(extractBearerToken(req));
+  res.json({ ok: true });
+});
+
+// Admin-only RBAC Management Routes
+app.get('/api/admin/keys', requireAdmin, (_req: Request, res: Response) => {
+  res.json({ keys: authManager.listSecretKeys() });
+});
+
+app.post('/api/admin/keys', requireAdmin, (req: Request, res: Response) => {
+  try {
+    const body = req.body ?? {};
+    const role: UserRole = body.role === 'admin' ? 'admin' : 'trader';
+    const created = authManager.createSecretKey(String(body.label || 'Trader Key'), role);
+    res.status(201).json(created);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Could not create key.' });
+  }
+});
+
+app.post('/api/admin/keys/:id/revoke', requireAdmin, (req: Request, res: Response) => {
+  try {
+    const summary = authManager.revokeSecretKey(String(req.params.id || ''));
+    res.json({ summary });
+  } catch (err) {
+    res.status(404).json({ error: err instanceof Error ? err.message : 'Key not found.' });
+  }
+});
+
+app.post('/api/admin/keys/:id/reset-device', requireAdmin, (req: Request, res: Response) => {
+  try {
+    const summary = authManager.resetKeyDeviceLock(String(req.params.id || ''));
+    res.json({ summary });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Could not reset device lock.' });
+  }
+});
+
+app.get('/api/admin/users', requireAdmin, (_req: Request, res: Response) => {
+  res.json({ users: authManager.listUsers() });
+});
+
+app.post('/api/admin/users', requireAdmin, (req: Request, res: Response) => {
+  try {
+    const body = req.body ?? {};
+    const role: UserRole = body.role === 'admin' ? 'admin' : 'trader';
+    const passcode = String(body.passcode || '').trim();
+    const user = authManager.createPasscodeUser({
+      displayName: String(body.displayName || ''),
+      passcode,
+      role,
+    });
+    res.status(201).json({ user, rawPasscode: passcode });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Could not create user.' });
+  }
+});
+
+app.post('/api/admin/users/:id/passcode', requireAdmin, (req: Request, res: Response) => {
+  try {
+    const passcode = String(req.body?.passcode || '').trim();
+    const user = authManager.setUserPasscode(String(req.params.id || ''), passcode);
+    res.json({ user, rawPasscode: passcode });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Could not update passcode.' });
+  }
+});
+
+app.delete('/api/admin/users/:id', requireAdmin, (req: Request, res: Response) => {
+  try {
+    const userId = String(req.params.id || '');
+    authManager.deleteUser(userId);
+    engineRegistry.deleteWorkspace(userId);
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Could not delete user.' });
+  }
+});
+
+app.post('/api/admin/users/:id/role', requireAdmin, (req: Request, res: Response) => {
+  try {
+    const role: UserRole = req.body?.role === 'admin' ? 'admin' : 'trader';
+    const user = authManager.updateUserRole(String(req.params.id || ''), role);
+    res.json({ user });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Could not update role.' });
+  }
+});
+
+app.post('/api/admin/users/:id/toggle', requireAdmin, (req: Request, res: Response) => {
+  try {
+    const user = authManager.toggleUserActive(String(req.params.id || ''), Boolean(req.body?.active));
+    res.json({ user });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Could not update user status.' });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Live Market & Bot SSE Stream (strictly private per signed-in user)
+// ---------------------------------------------------------------------------
+app.get('/api/stream', requireAuth, (req: AuthedRequest, res: Response) => {
+  const userEngine = getUserEngine(req);
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
   res.setHeader('X-Accel-Buffering', 'no');
   res.flushHeaders?.();
 
-  // Send immediate initial snapshot
-  res.write(`event: snapshot\ndata: ${JSON.stringify(engine.getSnapshot())}\n\n`);
+  res.write(`event: snapshot\ndata: ${JSON.stringify(userEngine.getSnapshot())}\n\n`);
 
-  const unsubscribe = engine.subscribe((evt) => {
+  const unsubscribe = userEngine.subscribe((evt) => {
     try {
       res.write(`event: ${evt.type}\ndata: ${JSON.stringify(evt.data)}\n\n`);
     } catch {
@@ -80,27 +386,29 @@ app.get('/api/stream', (req: Request, res: Response) => {
 });
 
 // ---------------------------------------------------------------------------
-// Core Trading & Snapshot Endpoints
+// Core Trading & Snapshot Endpoints (strictly isolated per signed-in user)
 // ---------------------------------------------------------------------------
-app.get('/api/snapshot', (_req: Request, res: Response) => {
-  res.json(engine.getSnapshot());
+app.get('/api/snapshot', requireAuth, (req: AuthedRequest, res: Response) => {
+  res.json(getUserEngine(req).getSnapshot());
 });
 
-app.get('/api/chart/:symbol', (req: Request, res: Response) => {
+app.get('/api/chart/:symbol', requireAuth, (req: AuthedRequest, res: Response) => {
+  const userEngine = getUserEngine(req);
   const symbol = String(req.params.symbol || '').toUpperCase();
-  if (!INSTRUMENT_MAP[symbol]) {
+  if (!userEngine.hasInstrument(symbol)) {
     res.status(404).json({ error: `Unknown instrument symbol: ${symbol}` });
     return;
   }
   const tfRaw = String(req.query.timeframe || '1m');
   const allowedTf: Timeframe[] = ['15s', '1m', '5m', '15m'];
   const timeframe: Timeframe = allowedTf.includes(tfRaw as Timeframe) ? (tfRaw as Timeframe) : '1m';
-  const payload = engine.getSymbolChart(symbol, timeframe);
+  const payload = userEngine.getSymbolChart(symbol, timeframe);
   res.json(payload);
 });
 
-app.post('/api/orders/manual', (req: Request, res: Response) => {
+app.post('/api/orders/manual', requireAuth, (req: AuthedRequest, res: Response) => {
   try {
+    const userEngine = getUserEngine(req);
     const body = req.body ?? {};
     const symbol = String(body.symbol || '').toUpperCase();
     const side = String(body.side || '').toUpperCase() as OrderSide;
@@ -108,7 +416,7 @@ app.post('/api/orders/manual', (req: Request, res: Response) => {
     const stopLoss = body.stopLoss !== undefined && body.stopLoss !== '' ? Number(body.stopLoss) : undefined;
     const takeProfit = body.takeProfit !== undefined && body.takeProfit !== '' ? Number(body.takeProfit) : undefined;
 
-    if (!INSTRUMENT_MAP[symbol]) {
+    if (!userEngine.hasInstrument(symbol)) {
       res.status(400).json({ error: 'Invalid or unsupported symbol.' });
       return;
     }
@@ -116,12 +424,26 @@ app.post('/api/orders/manual', (req: Request, res: Response) => {
       res.status(400).json({ error: 'Order side must be BUY or SELL.' });
       return;
     }
-    if (!Number.isFinite(lotSize) || lotSize <= 0 || lotSize > 50) {
-      res.status(400).json({ error: 'Lot size must be between 0.01 and 50.00.' });
+    if (!Number.isFinite(lotSize) || lotSize < 0.001 || lotSize > 500) {
+      res.status(400).json({ error: 'Lot size must be between 0.001 and 500.00.' });
       return;
     }
 
-    const pos = engine.openPositionInternal({
+    const snap = userEngine.getSnapshot();
+    if (snap.mt5.mode === 'mt5_live') {
+      const command = userEngine.enqueueLiveMt5Order({
+        symbol,
+        side,
+        lotSize,
+        stopLoss,
+        takeProfit,
+        strategyLabel: typeof body.strategyLabel === 'string' ? body.strategyLabel.slice(0, 32) : 'Manual MT5',
+      });
+      res.status(201).json({ command, snapshot: userEngine.getSnapshot() });
+      return;
+    }
+
+    const pos = userEngine.openPositionInternal({
       symbol,
       side,
       lotSize,
@@ -130,52 +452,75 @@ app.post('/api/orders/manual', (req: Request, res: Response) => {
       strategyLabel: typeof body.strategyLabel === 'string' ? body.strategyLabel.slice(0, 32) : 'Manual Scalp',
     });
 
-    res.status(201).json({ position: pos, snapshot: engine.getSnapshot() });
+    res.status(201).json({ position: pos, snapshot: userEngine.getSnapshot() });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to execute order.' });
   }
 });
 
-app.post('/api/orders/close', (req: Request, res: Response) => {
+app.post('/api/orders/close', requireAuth, (req: AuthedRequest, res: Response) => {
+  const userEngine = getUserEngine(req);
   const positionId = String(req.body?.positionId || '');
   if (!positionId) {
     res.status(400).json({ error: 'positionId is required.' });
     return;
   }
-  const trade = engine.closePositionInternal(positionId, 'MANUAL');
+  const trade = userEngine.closePositionInternal(positionId, 'MANUAL');
   if (!trade) {
     res.status(404).json({ error: 'Open position not found.' });
     return;
   }
-  res.json({ trade, snapshot: engine.getSnapshot() });
+  res.json({ trade, snapshot: userEngine.getSnapshot() });
 });
 
-app.post('/api/orders/flatten', (_req: Request, res: Response) => {
-  const closedCount = engine.flattenAll('MANUAL');
-  res.json({ closedCount, snapshot: engine.getSnapshot() });
+app.post('/api/orders/flatten', requireAuth, (req: AuthedRequest, res: Response) => {
+  const userEngine = getUserEngine(req);
+  const closedCount = userEngine.flattenAll('MANUAL');
+  res.json({ closedCount, snapshot: userEngine.getSnapshot() });
 });
 
-app.post('/api/bot/toggle', (req: Request, res: Response) => {
+app.post('/api/bot/toggle', requireAuth, (req: AuthedRequest, res: Response) => {
+  const userEngine = getUserEngine(req);
   const running = Boolean(req.body?.running);
-  const account = engine.setBotRunning(running);
-  res.json({ account, snapshot: engine.getSnapshot() });
+  const account = userEngine.setBotRunning(running);
+  res.json({ account, snapshot: userEngine.getSnapshot() });
 });
 
-app.post('/api/bot/reset-session', (_req: Request, res: Response) => {
-  res.json(engine.resetSession());
+app.post('/api/bot/reset-session', requireAuth, (req: AuthedRequest, res: Response) => {
+  res.json(getUserEngine(req).resetSession());
 });
 
-app.post('/api/settings', (req: Request, res: Response) => {
-  const updated = engine.updateRiskSettings(req.body ?? {});
-  res.json({ riskSettings: updated, snapshot: engine.getSnapshot() });
+app.post('/api/settings', requireAuth, (req: AuthedRequest, res: Response) => {
+  const userEngine = getUserEngine(req);
+  const updated = userEngine.updateRiskSettings(req.body ?? {});
+  res.json({ riskSettings: updated, snapshot: userEngine.getSnapshot() });
 });
 
-app.post('/api/backtest', (req: Request, res: Response) => {
+app.post('/api/instruments/custom', requireAuth, (req: AuthedRequest, res: Response) => {
+  try {
+    const userEngine = getUserEngine(req);
+    const body = req.body ?? {};
+    const inst = userEngine.addCustomInstrument({
+      symbol: String(body.symbol || ''),
+      name: typeof body.name === 'string' ? body.name : undefined,
+      mt5Symbol: typeof body.mt5Symbol === 'string' ? body.mt5Symbol : undefined,
+      category: body.category,
+      basePrice: body.basePrice !== undefined && body.basePrice !== '' ? Number(body.basePrice) : undefined,
+      digits: body.digits !== undefined && body.digits !== '' ? Number(body.digits) : undefined,
+    });
+    res.status(201).json({ instrument: inst, snapshot: userEngine.getSnapshot() });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to add custom symbol.' });
+  }
+});
+
+app.post('/api/backtest', requireAuth, (req: AuthedRequest, res: Response) => {
+  const userEngine = getUserEngine(req);
   const symbol = String(req.body?.symbol || 'NVDA').toUpperCase();
   const tfRaw = String(req.body?.timeframe || '1m');
   const strategyRaw = String(req.body?.strategy || 'multi_confluence');
 
-  if (!INSTRUMENT_MAP[symbol]) {
+  if (!userEngine.hasInstrument(symbol)) {
     res.status(400).json({ error: 'Invalid symbol.' });
     return;
   }
@@ -186,14 +531,14 @@ app.post('/api/backtest', (req: Request, res: Response) => {
   const allowedTf: Timeframe[] = ['15s', '1m', '5m', '15m'];
   const timeframe: Timeframe = allowedTf.includes(tfRaw as Timeframe) ? (tfRaw as Timeframe) : '1m';
 
-  const result = engine.runBacktest(symbol, timeframe, strategyRaw as StrategyId);
+  const result = userEngine.runBacktest(symbol, timeframe, strategyRaw as StrategyId);
   res.json(result);
 });
 
 // ---------------------------------------------------------------------------
 // Real AI Scalping Analysis via Gemini Interactions API
 // ---------------------------------------------------------------------------
-app.post('/api/ai/analyze', async (req: Request, res: Response) => {
+app.post('/api/ai/analyze', requireAuth, async (req: AuthedRequest, res: Response) => {
   const ai = getGeminiClient();
   if (!ai) {
     res.status(503).json({
@@ -202,17 +547,18 @@ app.post('/api/ai/analyze', async (req: Request, res: Response) => {
     return;
   }
 
+  const userEngine = getUserEngine(req);
   const symbol = String(req.body?.symbol || 'NVDA').toUpperCase();
   const tfRaw = String(req.body?.timeframe || '1m');
   const allowedTf: Timeframe[] = ['15s', '1m', '5m', '15m'];
   const timeframe: Timeframe = allowedTf.includes(tfRaw as Timeframe) ? (tfRaw as Timeframe) : '1m';
 
-  if (!INSTRUMENT_MAP[symbol]) {
+  if (!userEngine.hasInstrument(symbol)) {
     res.status(400).json({ error: 'Invalid symbol.' });
     return;
   }
 
-  const chart = engine.getSymbolChart(symbol, timeframe);
+  const chart = userEngine.getSymbolChart(symbol, timeframe);
   if (!chart) {
     res.status(404).json({ error: 'Chart data unavailable.' });
     return;
@@ -325,7 +671,7 @@ Give precise numeric entryPrice, stopLoss, and takeProfit anchored tightly aroun
 });
 
 // Market-wide AI breakout ranking
-app.post('/api/ai/scan-market', async (_req: Request, res: Response) => {
+app.post('/api/ai/scan-market', requireAuth, async (req: AuthedRequest, res: Response) => {
   const ai = getGeminiClient();
   if (!ai) {
     res.status(503).json({
@@ -334,7 +680,7 @@ app.post('/api/ai/scan-market', async (_req: Request, res: Response) => {
     return;
   }
 
-  const ticks = engine.getTicks().map((t) => ({
+  const ticks = getUserEngine(req).getTicks().map((t) => ({
     symbol: t.symbol,
     last: t.last,
     changePct: t.changePct,
@@ -393,54 +739,117 @@ app.post('/api/ai/scan-market', async (_req: Request, res: Response) => {
 });
 
 // ---------------------------------------------------------------------------
-// MetaTrader 5 (MT5) Secure Outbound EA Bridge
+// MetaTrader 5 (MT5) Private Per-User Bridge (every user manages their own)
 // ---------------------------------------------------------------------------
-app.post('/api/mt5/mode', (req: Request, res: Response) => {
+app.post('/api/mt5/mode', requireAuth, (req: AuthedRequest, res: Response) => {
   const mode = req.body?.mode as ExecutionMode;
   if (mode !== 'paper' && mode !== 'mt5_live') {
     res.status(400).json({ error: 'Mode must be paper or mt5_live.' });
     return;
   }
-  const status = engine.setExecutionMode(mode);
-  res.json({ mt5: status, snapshot: engine.getSnapshot() });
+  const userEngine = getUserEngine(req);
+  const status = userEngine.setExecutionMode(mode);
+  res.json({ mt5: status, snapshot: userEngine.getSnapshot() });
 });
 
-app.post('/api/mt5/broker', (req: Request, res: Response) => {
+app.post('/api/mt5/broker', requireAuth, (req: AuthedRequest, res: Response) => {
   try {
+    const userEngine = getUserEngine(req);
     const body = req.body ?? {};
     const brokerId = String(body.brokerId || '').trim();
     if (!brokerId) {
       res.status(400).json({ error: 'brokerId is required.' });
       return;
     }
-    const status = engine.setBrokerConfig({
+    const status = userEngine.setBrokerConfig({
       brokerId,
       customName: typeof body.customName === 'string' ? body.customName : undefined,
       customServer: typeof body.customServer === 'string' ? body.customServer : undefined,
       symbolSuffix: typeof body.symbolSuffix === 'string' ? body.symbolSuffix : undefined,
     });
-    res.json({ mt5: status, snapshot: engine.getSnapshot() });
+    res.json({ mt5: status, snapshot: userEngine.getSnapshot() });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid broker selection.' });
   }
 });
 
-app.get('/api/mt5/token', (_req: Request, res: Response) => {
-  // Returns the in-memory session bridge token for copy/paste into the user's MT5 EA inputs
-  res.json({ token: engine.getMt5Token() });
+app.post('/api/mt5/account', requireAuth, (req: AuthedRequest, res: Response) => {
+  const userEngine = getUserEngine(req);
+  const body = req.body ?? {};
+  const login = typeof body.login === 'string' ? body.login.trim() : '';
+  const server = typeof body.server === 'string' ? body.server.trim() : '';
+  if (login && !/^[a-zA-Z0-9_-]{3,32}$/.test(login)) {
+    res.status(400).json({ error: 'Account login must be 3 to 32 letters or digits.' });
+    return;
+  }
+  const status = userEngine.setExpectedMt5Account({ login, server });
+  res.json({ mt5: status, snapshot: userEngine.getSnapshot() });
 });
 
-app.post('/api/mt5/rotate-token', (_req: Request, res: Response) => {
-  const token = engine.rotateMt5Token();
-  res.json({ token, mt5: engine.getMt5Status() });
+app.get('/api/mt5/token', requireAuth, (req: AuthedRequest, res: Response) => {
+  // Returns strictly this signed-in user's own bridge token metadata
+  const userEngine = getUserEngine(req);
+  const mt5 = userEngine.getMt5Status();
+  res.json({
+    token: userEngine.getMt5Token(),
+    tokenAvailable: userEngine.hasTokenInMemory(),
+    tokenLength: mt5.tokenLength,
+    tokenSource: mt5.tokenSource,
+    usingEnvSecret: false,
+    rotationGraceUntil: mt5.rotationGraceUntil,
+  });
 });
 
-app.get('/api/mt5/ea-script', (req: Request, res: Response) => {
+app.post('/api/mt5/rotate-token', requireAuth, (req: AuthedRequest, res: Response) => {
+  const userEngine = getUserEngine(req);
+  const token = userEngine.rotateMt5Token(10 * 60_000);
+  const mt5 = userEngine.getMt5Status();
+  res.json({
+    token,
+    tokenAvailable: true,
+    tokenLength: mt5.tokenLength,
+    tokenSource: mt5.tokenSource,
+    usingEnvSecret: false,
+    rotationGraceUntil: mt5.rotationGraceUntil,
+    mt5,
+    graceWindowMinutes: 10,
+  });
+});
+
+app.post('/api/mt5/custom-token', requireAuth, (req: AuthedRequest, res: Response) => {
+  try {
+    const userEngine = getUserEngine(req);
+    const rawToken = typeof req.body?.token === 'string' ? req.body.token : '';
+    const cleaned = rawToken.replace(/[\r\n\t]/g, '').trim();
+    if (cleaned.length < 12 || cleaned.length > 128) {
+      res.status(400).json({ error: 'Custom X-MT5-Token must be between 12 and 128 characters.' });
+      return;
+    }
+    engineRegistry.assertTokenUniqueForUser(req.authSession!.userId, cleaned);
+    const token = userEngine.setCustomMt5Token(cleaned, 10 * 60_000);
+    const mt5 = userEngine.getMt5Status();
+    res.json({
+      token,
+      tokenAvailable: true,
+      tokenLength: mt5.tokenLength,
+      tokenSource: mt5.tokenSource,
+      usingEnvSecret: false,
+      rotationGraceUntil: mt5.rotationGraceUntil,
+      mt5,
+      snapshot: userEngine.getSnapshot(),
+    });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to save custom token.' });
+  }
+});
+
+app.get('/api/mt5/ea-script', requireAuth, (req: AuthedRequest, res: Response) => {
+  const userEngine = getUserEngine(req);
   const proto = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'https';
   const host = (req.headers['x-forwarded-host'] as string) || req.headers.host || 'localhost:3000';
   const configuredUrl = process.env.APP_URL?.trim();
   const baseUrl = configuredUrl && configuredUrl.startsWith('http') ? configuredUrl : `${proto}://${host}`;
-  const mt5Status = engine.getMt5Status();
+  const mt5Status = userEngine.getMt5Status();
   const script = generateMql5BridgeScript(baseUrl, {
     brokerName: mt5Status.selectedBrokerName,
     brokerServer: mt5Status.selectedBrokerServer,
@@ -453,17 +862,23 @@ app.get('/api/mt5/ea-script', (req: Request, res: Response) => {
   res.send(script);
 });
 
-app.post('/api/mt5/heartbeat', requireMt5Auth, (req: Request, res: Response) => {
-  engine.recordMt5Heartbeat(req.body ?? {});
+app.post('/api/mt5/heartbeat', requireMt5Auth, (req: AuthedRequest, res: Response) => {
+  req.mt5Engine!.recordMt5Heartbeat(req.body ?? {});
   res.json({ ok: true, serverTime: Date.now() });
 });
 
-app.get('/api/mt5/orders', requireMt5Auth, (_req: Request, res: Response) => {
-  const commands = engine.dequeuePendingMt5Commands();
-  res.json({ commands, serverTime: Date.now() });
+app.get('/api/mt5/orders', requireMt5Auth, (req: AuthedRequest, res: Response) => {
+  const mt5Engine = req.mt5Engine!;
+  const commands = mt5Engine.dequeuePendingMt5Commands();
+  res.json({
+    commands,
+    quickProfitUsd: mt5Engine.getQuickProfitTargetForMt5(),
+    serverTime: Date.now(),
+  });
 });
 
-app.post('/api/mt5/ack', requireMt5Auth, (req: Request, res: Response) => {
+app.post('/api/mt5/ack', requireMt5Auth, (req: AuthedRequest, res: Response) => {
+  const mt5Engine = req.mt5Engine!;
   const body = req.body ?? {};
   const commandId = String(body.commandId || '');
   const status = body.status === 'filled' || body.status === 'rejected' ? body.status : null;
@@ -471,7 +886,7 @@ app.post('/api/mt5/ack', requireMt5Auth, (req: Request, res: Response) => {
     res.status(400).json({ error: 'commandId and status (filled|rejected) are required.' });
     return;
   }
-  const updated = engine.acknowledgeMt5Command({
+  const updated = mt5Engine.acknowledgeMt5Command({
     commandId,
     status,
     mt5Ticket: typeof body.mt5Ticket === 'number' ? body.mt5Ticket : undefined,
@@ -490,7 +905,10 @@ app.post('/api/mt5/ack', requireMt5Auth, (req: Request, res: Response) => {
 // Frontend Serving (Vite in dev, dist/ in production)
 // ---------------------------------------------------------------------------
 async function bootstrap() {
-  const isProd = process.env.NODE_ENV === 'production' || fs.existsSync(path.resolve(__dirname, '../dist/index.html'));
+  const httpServer = http.createServer(app);
+  const enableHmr = process.env.ENABLE_HMR === 'true' && process.env.DISABLE_HMR !== 'true';
+  const disableHmr = !enableHmr;
+  const isProd = process.env.NODE_ENV === 'production';
   const distDir = path.resolve(__dirname, 'dist');
   const altDistDir = path.resolve(__dirname, '../dist');
   const resolvedDist = fs.existsSync(path.join(distDir, 'index.html'))
@@ -499,26 +917,62 @@ async function bootstrap() {
       ? altDistDir
       : null;
 
-  if (process.env.NODE_ENV === 'production' && resolvedDist) {
+  if (isProd && resolvedDist) {
     app.use(express.static(resolvedDist));
     app.get('*', (_req: Request, res: Response) => {
       res.sendFile(path.join(resolvedDist, 'index.html'));
     });
-  } else if (!isProd || !resolvedDist) {
+  } else if (!isProd) {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        allowedHosts: true,
+        hmr: enableHmr
+          ? {
+              server: httpServer,
+              protocol: 'wss',
+              clientPort: 443,
+            }
+          : false,
+        ws: enableHmr
+          ? {
+              server: httpServer,
+              protocol: 'wss',
+              clientPort: 443,
+            }
+          : false,
+        watch: enableHmr ? {} : null,
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
-  } else {
+  } else if (resolvedDist) {
     app.use(express.static(resolvedDist));
     app.get('*', (_req: Request, res: Response) => {
       res.sendFile(path.join(resolvedDist, 'index.html'));
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`VortexDesk server listening on http://localhost:${PORT}`);
+  // Prevent benign WebSocket/proxy disconnects from silently killing the API server
+  httpServer.on('clientError', (err, socket) => {
+    if (socket.writable && !socket.destroyed) {
+      socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
+    }
+    if ((err as NodeJS.ErrnoException).code !== 'ECONNRESET') {
+      console.warn('[HTTP clientError]', err.message);
+    }
+  });
+
+  process.on('unhandledRejection', (reason) => {
+    console.warn('[UnhandledRejection]', reason instanceof Error ? reason.message : String(reason));
+  });
+
+  process.on('uncaughtException', (err) => {
+    console.error('[UncaughtException]', err.message);
+  });
+
+  httpServer.listen(PORT, '0.0.0.0', () => {
+    console.log(`VortexDesk server listening on http://localhost:${PORT} (mode=${isProd ? 'prod' : 'dev'}, hmr=${disableHmr ? 'off' : 'wss:443'})`);
   });
 }
 

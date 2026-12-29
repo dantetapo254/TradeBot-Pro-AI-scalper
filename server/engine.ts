@@ -35,7 +35,7 @@ import {
   evaluateScalpSignal,
   roundPrice,
 } from '../src/lib/indicators.ts';
-import { BROKER_MAP } from '../src/lib/brokers.ts';
+import { BROKER_MAP, MT5_BROKERS } from '../src/lib/brokers.ts';
 
 const TIMEFRAME_MS: Record<Timeframe, number> = {
   '15s': 15_000,
@@ -71,7 +71,40 @@ function gaussianRandom(): number {
   return Math.sqrt(-2.0 * Math.log(u)) * Math.cos(2.0 * Math.PI * v);
 }
 
+export interface PersistedWorkspaceState {
+  version: 1;
+  userId: string;
+  riskSettings?: Partial<RiskSettings>;
+  executionMode?: ExecutionMode;
+  selectedBrokerId?: string;
+  selectedBrokerName?: string;
+  selectedBrokerServer?: string;
+  symbolSuffix?: string;
+  expectedAccountLogin?: string | null;
+  expectedBrokerServer?: string | null;
+  mt5TokenHashHex?: string;
+  mt5TokenLen?: number;
+  mt5TokenPrefix4?: string;
+  mt5TokenSource?: 'generated' | 'rotated' | 'custom';
+  previousTokenHashHex?: string | null;
+  previousTokenGraceUntil?: number | null;
+  botRunning?: boolean;
+  balance?: number;
+  startingBalance?: number;
+  closedTrades?: ClosedTrade[];
+  positions?: OpenPosition[];
+  updatedAt?: number;
+}
+
+export interface EngineOptions {
+  userId?: string;
+  initialState?: PersistedWorkspaceState | null;
+  onPersist?: (state: PersistedWorkspaceState) => void;
+}
+
 export class ScalpingEngine {
+  public readonly userId: string;
+  private onPersist?: (state: PersistedWorkspaceState) => void;
   private symbols = new Map<string, SymbolRuntimeState>();
   private riskSettings: RiskSettings = { ...DEFAULT_RISK_SETTINGS };
   private startingBalance = DEFAULT_RISK_SETTINGS.accountBalance;
@@ -86,20 +119,28 @@ export class ScalpingEngine {
   private circuitBreakerReason: string | null = null;
   private latencies: number[] = [];
 
-  // MT5 Bridge state (in-memory, zero hardcoded secrets)
-  private mt5Token: string;
+  // Per-user private MT5 Bridge state (zero shared/hardcoded secrets, SHA-256 timing-safe auth)
+  private mt5Token: string | null = null;
+  private mt5TokenHash: Buffer;
+  private mt5TokenLen = 40;
+  private mt5TokenPrefix4 = '';
+  private previousTokenHash: Buffer | null = null;
+  private previousTokenGraceUntil: number | null = null;
+  private mt5TokenSource: 'env' | 'generated' | 'rotated' | 'custom' = 'generated';
   private mt5LastHeartbeatAt: number | null = null;
   private mt5AccountLogin: string | null = null;
   private mt5BrokerServer: string | null = null;
+  private expectedAccountLogin: string | null = null;
+  private expectedBrokerServer: string | null = null;
   private mt5AccountEquity: number | null = null;
   private mt5AccountBalance: number | null = null;
   private mt5AccountLeverage: string | null = null;
   private mt5PingMs: number | null = null;
   private mt5Commands: Mt5OrderCommand[] = [];
   private nextPaperTicket = 842010;
-  private selectedBrokerId = 'ic_markets';
-  private selectedBrokerName = 'IC Markets';
-  private selectedBrokerServer = 'ICMarketsSC-MT5-4';
+  private selectedBrokerId = 'custom_mt5';
+  private selectedBrokerName = 'Not Configured';
+  private selectedBrokerServer = '';
   private symbolSuffix = '';
   private rejectedAttempts = 0;
   private lastRejectedAt: number | null = null;
@@ -110,18 +151,108 @@ export class ScalpingEngine {
   private tickTimer: NodeJS.Timeout | null = null;
   private tickCount = 0;
 
-  constructor() {
-    const envSecret = process.env.MT5_BRIDGE_SECRET?.trim();
-    if (envSecret && envSecret.length >= 12) {
-      this.mt5Token = envSecret;
-      this.usingEnvSecret = true;
+  constructor(options: EngineOptions = {}) {
+    this.userId = options.userId || 'local';
+    this.onPersist = options.onPersist;
+
+    const init = options.initialState;
+    if (init?.mt5TokenHashHex && /^[0-9a-f]{64}$/i.test(init.mt5TokenHashHex)) {
+      this.mt5Token = null; // Raw token is never persisted plaintext to disk
+      this.mt5TokenHash = Buffer.from(init.mt5TokenHashHex, 'hex');
+      this.mt5TokenLen = typeof init.mt5TokenLen === 'number' && init.mt5TokenLen > 0 ? init.mt5TokenLen : 40;
+      this.mt5TokenPrefix4 = typeof init.mt5TokenPrefix4 === 'string' ? init.mt5TokenPrefix4.slice(0, 4) : '';
+      this.mt5TokenSource =
+        init.mt5TokenSource === 'rotated' || init.mt5TokenSource === 'custom'
+          ? init.mt5TokenSource
+          : 'generated';
+      if (
+        init.previousTokenHashHex &&
+        /^[0-9a-f]{64}$/i.test(init.previousTokenHashHex) &&
+        typeof init.previousTokenGraceUntil === 'number' &&
+        init.previousTokenGraceUntil > Date.now()
+      ) {
+        this.previousTokenHash = Buffer.from(init.previousTokenHashHex, 'hex');
+        this.previousTokenGraceUntil = init.previousTokenGraceUntil;
+      }
     } else {
-      this.mt5Token = crypto.randomBytes(20).toString('hex');
-      this.usingEnvSecret = false;
+      const fresh = crypto.randomBytes(20).toString('hex');
+      this.mt5Token = fresh;
+      this.mt5TokenHash = this.hashToken(fresh);
+      this.mt5TokenLen = fresh.length;
+      this.mt5TokenPrefix4 = fresh.slice(0, 4);
+      this.mt5TokenSource = 'generated';
     }
 
     this.seedMarkets();
-    this.seedSessionHistoryFromRealStrategies();
+
+    if (init) {
+      if (init.riskSettings) this.updateRiskSettings(init.riskSettings, false);
+      if (init.executionMode === 'paper' || init.executionMode === 'mt5_live') {
+        this.executionMode = init.executionMode;
+      }
+      if (typeof init.selectedBrokerId === 'string' && init.selectedBrokerId) {
+        this.selectedBrokerId = init.selectedBrokerId;
+      }
+      if (typeof init.selectedBrokerName === 'string') {
+        this.selectedBrokerName = init.selectedBrokerName;
+      }
+      if (typeof init.selectedBrokerServer === 'string') {
+        this.selectedBrokerServer = init.selectedBrokerServer;
+      }
+      if (typeof init.symbolSuffix === 'string') {
+        this.symbolSuffix = init.symbolSuffix;
+      }
+      this.expectedAccountLogin = init.expectedAccountLogin ?? null;
+      this.expectedBrokerServer = init.expectedBrokerServer ?? null;
+      if (typeof init.botRunning === 'boolean') this.botRunning = init.botRunning;
+      if (typeof init.startingBalance === 'number' && Number.isFinite(init.startingBalance) && init.startingBalance > 0) {
+        this.startingBalance = init.startingBalance;
+      }
+      if (typeof init.balance === 'number' && Number.isFinite(init.balance) && init.balance >= 0) {
+        this.balance = init.balance;
+      }
+      if (Array.isArray(init.closedTrades)) this.closedTrades = init.closedTrades.slice(0, 120);
+      if (Array.isArray(init.positions)) this.positions = init.positions.slice(0, 50);
+    }
+
+    this.equityCurve = [{ time: Date.now() - 60_000, equity: this.balance, balance: this.balance }];
+    this.persistState();
+  }
+
+  public getWorkspaceState(): PersistedWorkspaceState {
+    return {
+      version: 1,
+      userId: this.userId,
+      riskSettings: this.riskSettings,
+      executionMode: this.executionMode,
+      selectedBrokerId: this.selectedBrokerId,
+      selectedBrokerName: this.selectedBrokerName,
+      selectedBrokerServer: this.selectedBrokerServer,
+      symbolSuffix: this.symbolSuffix,
+      expectedAccountLogin: this.expectedAccountLogin,
+      expectedBrokerServer: this.expectedBrokerServer,
+      mt5TokenHashHex: this.mt5TokenHash.toString('hex'),
+      mt5TokenLen: this.mt5TokenLen,
+      mt5TokenPrefix4: this.mt5TokenPrefix4,
+      mt5TokenSource: this.mt5TokenSource === 'env' ? 'generated' : this.mt5TokenSource,
+      previousTokenHashHex: this.previousTokenHash ? this.previousTokenHash.toString('hex') : null,
+      previousTokenGraceUntil: this.previousTokenGraceUntil,
+      botRunning: this.botRunning,
+      balance: this.balance,
+      startingBalance: this.startingBalance,
+      closedTrades: this.closedTrades.slice(0, 120),
+      positions: this.positions.slice(0, 50),
+      updatedAt: Date.now(),
+    };
+  }
+
+  private persistState(): void {
+    if (!this.onPersist) return;
+    try {
+      this.onPersist(this.getWorkspaceState());
+    } catch {
+      // Never crash trading ticks on disk write failure
+    }
   }
 
   public start(): void {
@@ -515,6 +646,16 @@ export class ScalpingEngine {
         }
       }
 
+      // Fast Small-Profit Collector: bank small profit quickly and recycle immediately
+      if (
+        this.riskSettings.quickProfitEnabled &&
+        this.riskSettings.quickProfitUsd > 0 &&
+        pos.unrealizedPnl >= this.riskSettings.quickProfitUsd
+      ) {
+        toClose.push({ pos, reason: 'TP' });
+        continue;
+      }
+
       // Check TP / SL triggers
       const hitTp = pos.side === 'BUY' ? exitQuote >= pos.takeProfit : exitQuote <= pos.takeProfit;
       const hitSl = pos.side === 'BUY' ? exitQuote <= pos.stopLoss : exitQuote >= pos.stopLoss;
@@ -542,39 +683,17 @@ export class ScalpingEngine {
 
     for (const { pos, reason } of toClose) {
       this.closePositionInternal(pos.id, reason);
+      if (this.riskSettings.fastCycleEnabled && reason === 'TP') {
+        const st = this.symbols.get(pos.symbol);
+        if (st) {
+          // Allow rapid re-entry on next clean signal after banking a quick profit
+          st.lastTradeAt = Math.min(st.lastTradeAt, now - Math.max(0, (this.riskSettings.cooldownSec - 2) * 1000));
+        }
+      }
     }
 
-    // Circuit Breaker Checks
-    const netPnlToday = this.computeRealizedToday() + this.computeUnrealizedPnl();
-    if (!this.circuitBreakerTripped && this.riskSettings.maxDailyLossUsd > 0 && netPnlToday <= -this.riskSettings.maxDailyLossUsd) {
-      this.circuitBreakerTripped = true;
-      this.circuitBreakerReason = `Daily max loss limit (-$${this.riskSettings.maxDailyLossUsd.toFixed(0)}) reached. Trading paused.`;
-      this.botRunning = false;
-      this.flattenAll('CIRCUIT_BREAKER');
-      this.emit('alert', {
-        id: `ALT-${now}`,
-        severity: 'error',
-        title: 'Circuit Breaker Triggered',
-        message: this.circuitBreakerReason,
-        timestamp: now,
-      });
-    } else if (
-      !this.circuitBreakerTripped &&
-      this.riskSettings.dailyProfitTargetUsd > 0 &&
-      netPnlToday >= this.riskSettings.dailyProfitTargetUsd
-    ) {
-      this.circuitBreakerTripped = true;
-      this.circuitBreakerReason = `Daily profit target (+$${this.riskSettings.dailyProfitTargetUsd.toFixed(0)}) locked in. Bot paused to protect gains.`;
-      this.botRunning = false;
-      this.flattenAll('CIRCUIT_BREAKER');
-      this.emit('alert', {
-        id: `ALT-${now}`,
-        severity: 'success',
-        title: 'Daily Target Locked',
-        message: this.circuitBreakerReason,
-        timestamp: now,
-      });
-    }
+    // Loss guard removed — positions run continuously until TP/SL/trailing/quick-profit close or manual stop.
+    void this.computeRealizedToday;
   }
 
   private scanBreakoutsAndAutoExecute(now: number): void {
@@ -596,16 +715,16 @@ export class ScalpingEngine {
       const cfg = state.config;
       const spreadRatio = state.spreadPoints / Math.max(cfg.spreadPoints, 1);
       const entry = evalResult.side === 'BUY' ? state.ask : state.bid;
-      const atr = Math.max(state.indicators1m.atr14, cfg.pointValue * cfg.spreadPoints * 2);
       const isBidirectional = evalResult.strategy === 'bidirectional_adaptive';
-      const slDist = Math.max(
-        atr * (isBidirectional ? Math.max(this.riskSettings.slAtrMultiplier, 1.5) : this.riskSettings.slAtrMultiplier),
-        cfg.pointValue * state.spreadPoints * 2.5
+      const safe = this.computeSafeStopDistances(
+        cfg,
+        state,
+        entry,
+        isBidirectional ? Math.max(this.riskSettings.slAtrMultiplier, 1.5) : this.riskSettings.slAtrMultiplier,
+        isBidirectional ? Math.max(this.riskSettings.tpAtrMultiplier, 1.35) : this.riskSettings.tpAtrMultiplier
       );
-      // Dual-Side Adaptive uses tighter targets calibrated to empirical high-win-rate scalp exits
-      const tpDist = isBidirectional
-        ? Math.max(atr * 1.05, cfg.pointValue * state.spreadPoints * 3.0)
-        : Math.max(atr * this.riskSettings.tpAtrMultiplier, slDist * 1.35);
+      const slDist = safe.slDist;
+      const tpDist = isBidirectional ? Math.max(safe.minBrokerFloor, state.indicators1m.atr14 * 1.15) : safe.tpDist;
 
       const sl = roundPrice(evalResult.side === 'BUY' ? entry - slDist : entry + slDist, cfg);
       const tp = roundPrice(evalResult.side === 'BUY' ? entry + tpDist : entry - tpDist, cfg);
@@ -645,7 +764,6 @@ export class ScalpingEngine {
       // Check auto-execution eligibility
       const canAutoTrade =
         this.botRunning &&
-        !this.circuitBreakerTripped &&
         this.positions.length < this.riskSettings.maxConcurrentTrades &&
         !hasConflict &&
         evalResult.confidence >= this.riskSettings.minConfidence &&
@@ -656,20 +774,270 @@ export class ScalpingEngine {
         const lots =
           this.riskSettings.sizingMode === 'fixed'
             ? this.riskSettings.fixedLotSize
-            : calcLotSizeFromRisk(this.balance, this.riskSettings.riskPerTradePct, slDist, cfg);
+            : calcLotSizeFromRisk(
+                this.executionMode === 'mt5_live' && this.mt5AccountBalance !== null
+                  ? this.mt5AccountBalance
+                  : this.balance,
+                this.riskSettings.riskPerTradePct,
+                slDist,
+                cfg
+              );
 
-        this.openPositionInternal({
-          symbol: sym,
-          side: evalResult.side,
-          lotSize: lots,
-          stopLoss: sl,
-          takeProfit: tp,
-          strategy: evalResult.strategy,
-          strategyLabel: evalResult.strategyLabel,
-        });
-        signal.status = 'executed';
+        if (this.executionMode === 'mt5_live') {
+          const mt5Status = this.getMt5Status();
+          const recentLiveCount = this.mt5Commands.filter(
+            (c) => c.type === 'OPEN' && (c.status === 'queued' || c.status === 'dispatched')
+          ).length;
+          if (mt5Status.connected && mt5Status.accountMatched !== false && recentLiveCount < this.riskSettings.maxConcurrentTrades) {
+            this.enqueueLiveMt5Order({
+              symbol: sym,
+              side: evalResult.side,
+              lotSize: lots,
+              stopLoss: sl,
+              takeProfit: tp,
+              strategyLabel: evalResult.strategyLabel,
+            });
+            signal.status = 'executed';
+          }
+        } else {
+          this.openPositionInternal({
+            symbol: sym,
+            side: evalResult.side,
+            lotSize: lots,
+            stopLoss: sl,
+            takeProfit: tp,
+            strategy: evalResult.strategy,
+            strategyLabel: evalResult.strategyLabel,
+          });
+          signal.status = 'executed';
+        }
       }
     }
+  }
+
+  public enqueueLiveMt5Order(params: {
+    symbol: string;
+    side: OrderSide;
+    lotSize: number;
+    stopLoss?: number;
+    takeProfit?: number;
+    strategyLabel?: string;
+  }): Mt5OrderCommand {
+    const state = this.symbols.get(params.symbol);
+    if (!state) throw new Error(`Unsupported symbol: ${params.symbol}`);
+
+    const mt5Status = this.getMt5Status();
+    if (!mt5Status.connected) {
+      throw new Error('MT5 EA is not connected yet. Attach VortexDesk_Bridge.mq5 in MT5 to send live orders.');
+    }
+    if (mt5Status.accountMatched === false) {
+      throw new Error(mt5Status.accountMismatchMessage || 'Connected MT5 account does not match your linked login/server.');
+    }
+
+    const cfg = state.config;
+    const entry = params.side === 'BUY' ? state.ask : state.bid;
+    const safe = this.computeSafeStopDistances(
+      cfg,
+      state,
+      entry,
+      this.riskSettings.slAtrMultiplier,
+      this.riskSettings.tpAtrMultiplier
+    );
+
+    let stopLoss =
+      params.stopLoss && Number.isFinite(params.stopLoss) && params.stopLoss > 0
+        ? roundPrice(params.stopLoss, cfg)
+        : roundPrice(params.side === 'BUY' ? entry - safe.slDist : entry + safe.slDist, cfg);
+    let takeProfit =
+      params.takeProfit && Number.isFinite(params.takeProfit) && params.takeProfit > 0
+        ? roundPrice(params.takeProfit, cfg)
+        : roundPrice(params.side === 'BUY' ? entry + safe.tpDist : entry - safe.tpDist, cfg);
+
+    // Guarantee valid stop orientation & minimum broker-safe distance
+    if (params.side === 'BUY') {
+      if (stopLoss >= entry - safe.minBrokerFloor) stopLoss = roundPrice(entry - safe.slDist, cfg);
+      if (takeProfit <= entry + safe.minBrokerFloor) takeProfit = roundPrice(entry + safe.tpDist, cfg);
+    } else {
+      if (stopLoss <= entry + safe.minBrokerFloor) stopLoss = roundPrice(entry + safe.slDist, cfg);
+      if (takeProfit >= entry - safe.minBrokerFloor) takeProfit = roundPrice(entry - safe.tpDist, cfg);
+    }
+
+    const cleanLots = Math.max(0.001, Math.min(500, Math.round(params.lotSize * 1000) / 1000));
+    const factor = Math.pow(10, cfg.digits);
+    const slDistance = Math.round(Math.max(safe.minBrokerFloor, Math.abs(entry - stopLoss)) * factor) / factor;
+    const tpDistance = Math.round(Math.max(safe.minBrokerFloor, Math.abs(takeProfit - entry)) * factor) / factor;
+    const cmd: Mt5OrderCommand = {
+      id: `CMD-${crypto.randomBytes(4).toString('hex').toUpperCase()}`,
+      type: 'OPEN',
+      symbol: this.formatBrokerSymbol(cfg),
+      side: params.side,
+      lotSize: cleanLots,
+      price: entry,
+      stopLoss,
+      takeProfit,
+      slDistance,
+      tpDistance,
+      strategy: params.strategyLabel || 'Live MT5 Order',
+      createdAt: Date.now(),
+      status: 'queued',
+    };
+    this.mt5Commands.unshift(cmd);
+    if (this.mt5Commands.length > 100) this.mt5Commands.pop();
+    state.lastTradeAt = Date.now();
+    this.emit('alert', {
+      id: `ALT-${Date.now()}`,
+      severity: 'success',
+      title: `Queued MT5 ${cmd.side} ${cmd.symbol}`,
+      message: `${cmd.lotSize?.toFixed(2)} lots dispatched to ${mt5Status.brokerServer || mt5Status.selectedBrokerName}.`,
+      timestamp: Date.now(),
+    });
+    return cmd;
+  }
+
+  /**
+   * Computes generous broker-safe SL/TP distances so stops pass MT5 StopsLevel,
+   * FreezeLevel, spread, and tick-movement checks across Forex, Metals, Indices,
+   * Crypto, Stocks, and Synthetics.
+   */
+  private computeSafeStopDistances(
+    cfg: InstrumentConfig,
+    state: SymbolRuntimeState,
+    entry: number,
+    slAtrMult: number,
+    tpAtrMult: number
+  ): { slDist: number; tpDist: number; minBrokerFloor: number } {
+    const spreadFloor = cfg.pointValue * Math.max(state.spreadPoints, cfg.spreadPoints) * 4.5;
+    const pctBase =
+      cfg.category === 'Crypto'
+        ? 0.0035
+        : cfg.category === 'Indices' || cfg.category === 'Commodities' || cfg.category === 'Synthetics'
+          ? 0.0018
+          : cfg.category === 'Stocks'
+            ? 0.0025
+            : 0.00075;
+    const pctFloor = entry * pctBase;
+    const minBrokerFloor = Math.max(spreadFloor, pctFloor, cfg.pointValue * 25);
+    const atr = Math.max(state.indicators1m.atr14, minBrokerFloor * 0.65);
+    const slDist = Math.max(atr * slAtrMult, minBrokerFloor * 1.25);
+    const tpDist = Math.max(atr * tpAtrMult, slDist * 1.3, minBrokerFloor * 1.5);
+    return { slDist, tpDist, minBrokerFloor };
+  }
+
+  public hasInstrument(symbol: string): boolean {
+    return this.symbols.has(symbol.toUpperCase());
+  }
+
+  public getInstruments(): InstrumentConfig[] {
+    return Array.from(this.symbols.values()).map((s) => s.config);
+  }
+
+  public addCustomInstrument(input: {
+    symbol: string;
+    name?: string;
+    mt5Symbol?: string;
+    category?: InstrumentConfig['category'];
+    basePrice?: number;
+    digits?: number;
+  }): InstrumentConfig {
+    const cleanSym = String(input.symbol || '')
+      .trim()
+      .toUpperCase()
+      .replace(/[^A-Z0-9._-]/g, '')
+      .slice(0, 14);
+    if (!cleanSym || cleanSym.length < 2) {
+      throw new Error('Symbol must be at least 2 characters (e.g. EURGBP, NZDUSD, XAGUSD).');
+    }
+    const existing = this.symbols.get(cleanSym);
+    if (existing) {
+      if (!this.riskSettings.watchedSymbols.includes(cleanSym)) {
+        this.riskSettings.watchedSymbols = [...this.riskSettings.watchedSymbols, cleanSym];
+      }
+      return existing.config;
+    }
+
+    const isJpy = cleanSym.includes('JPY');
+    const isFx = /^(EUR|GBP|USD|AUD|NZD|CAD|CHF|JPY){2}$/.test(cleanSym);
+    const digits =
+      typeof input.digits === 'number' && Number.isFinite(input.digits)
+        ? Math.max(0, Math.min(5, Math.round(input.digits)))
+        : isFx
+          ? isJpy
+            ? 3
+            : 5
+          : 2;
+    const basePrice =
+      typeof input.basePrice === 'number' && Number.isFinite(input.basePrice) && input.basePrice > 0
+        ? input.basePrice
+        : isFx
+          ? isJpy
+            ? 150.0
+            : 1.1
+          : 100.0;
+    const pointValue = Math.pow(10, -digits);
+    const cfg: InstrumentConfig = {
+      symbol: cleanSym,
+      name: (typeof input.name === 'string' && input.name.trim() ? input.name.trim() : `${cleanSym} Custom`).slice(0, 48),
+      category: input.category || (isFx ? 'Forex' : 'Stocks'),
+      basePrice,
+      digits,
+      pointValue,
+      contractSize: isFx ? 100000 : 10,
+      spreadPoints: isFx ? 10 : 12,
+      volatility: isFx ? 0.00015 : 0.00045,
+      avgVolume: 30000,
+      mt5Symbol: (typeof input.mt5Symbol === 'string' && input.mt5Symbol.trim() ? input.mt5Symbol.trim() : cleanSym).slice(0, 32),
+    };
+
+    const now = Date.now();
+    const candles1m: Candle[] = [];
+    let price = cfg.basePrice;
+    let drift = (Math.random() - 0.5) * cfg.volatility * 0.5;
+    const num1m = 160;
+    const startTs = Math.floor(now / 60_000) * 60_000 - num1m * 60_000;
+    for (let i = 0; i < num1m; i++) {
+      if (i % 14 === 0) drift = (Math.random() - 0.5) * cfg.volatility * 0.8;
+      const open = price;
+      const stepVol = cfg.volatility * (0.9 + Math.random() * 1.2);
+      const close = Math.max(cfg.pointValue * 10, open * (1 + drift * 3.2 + gaussianRandom() * stepVol * 2));
+      const high = Math.max(open, close) * (1 + Math.abs(gaussianRandom()) * stepVol * 1.4);
+      const low = Math.max(cfg.pointValue * 5, Math.min(open, close) * (1 - Math.abs(gaussianRandom()) * stepVol * 1.4));
+      candles1m.push({
+        time: startTs + i * 60_000,
+        open: roundPrice(open, cfg),
+        high: roundPrice(high, cfg),
+        low: roundPrice(low, cfg),
+        close: roundPrice(close, cfg),
+        volume: Math.round(cfg.avgVolume * (0.7 + Math.random() * 0.8)),
+      });
+      price = close;
+    }
+    const spreadPrice = cfg.spreadPoints * cfg.pointValue;
+    this.symbols.set(cleanSym, {
+      config: cfg,
+      lastPrice: roundPrice(price, cfg),
+      openDayPrice: candles1m[0].open,
+      bid: roundPrice(price - spreadPrice / 2, cfg),
+      ask: roundPrice(price + spreadPrice / 2, cfg),
+      spreadPoints: cfg.spreadPoints,
+      drift,
+      driftAge: 0,
+      candles: {
+        '15s': this.buildDerivedTimeframe(candles1m, '15s', cfg, now),
+        '1m': candles1m,
+        '5m': this.aggregateCandles(candles1m, 5, TIMEFRAME_MS['5m']),
+        '15m': this.aggregateCandles(candles1m, 15, TIMEFRAME_MS['15m']),
+      },
+      indicators1m: computeIndicators(candles1m),
+      patterns1m: detectCandlestickPatterns(candles1m),
+      lastSignalAt: 0,
+      lastTradeAt: 0,
+      cumulativeVolume: candles1m.reduce((acc, c) => acc + c.volume, 0),
+    });
+
+    if (!this.riskSettings.watchedSymbols.includes(cleanSym)) {
+      this.riskSettings.watchedSymbols = [...this.riskSettings.watchedSymbols, cleanSym];
+    }
+    return cfg;
   }
 
   public openPositionInternal(params: {
@@ -687,19 +1055,31 @@ export class ScalpingEngine {
 
     const cfg = state.config;
     const entry = params.side === 'BUY' ? state.ask : state.bid;
-    const atr = Math.max(state.indicators1m.atr14, cfg.pointValue * state.spreadPoints * 2);
-    const defaultSlDist = Math.max(atr * this.riskSettings.slAtrMultiplier, cfg.pointValue * state.spreadPoints * 2.5);
-    const defaultTpDist = Math.max(atr * this.riskSettings.tpAtrMultiplier, defaultSlDist * 1.4);
+    const safe = this.computeSafeStopDistances(
+      cfg,
+      state,
+      entry,
+      this.riskSettings.slAtrMultiplier,
+      this.riskSettings.tpAtrMultiplier
+    );
 
-    const stopLoss =
+    let stopLoss =
       params.stopLoss && Number.isFinite(params.stopLoss) && params.stopLoss > 0
         ? roundPrice(params.stopLoss, cfg)
-        : roundPrice(params.side === 'BUY' ? entry - defaultSlDist : entry + defaultSlDist, cfg);
+        : roundPrice(params.side === 'BUY' ? entry - safe.slDist : entry + safe.slDist, cfg);
 
-    const takeProfit =
+    let takeProfit =
       params.takeProfit && Number.isFinite(params.takeProfit) && params.takeProfit > 0
         ? roundPrice(params.takeProfit, cfg)
-        : roundPrice(params.side === 'BUY' ? entry + defaultTpDist : entry - defaultTpDist, cfg);
+        : roundPrice(params.side === 'BUY' ? entry + safe.tpDist : entry - safe.tpDist, cfg);
+
+    if (params.side === 'BUY') {
+      if (stopLoss >= entry - safe.minBrokerFloor) stopLoss = roundPrice(entry - safe.slDist, cfg);
+      if (takeProfit <= entry + safe.minBrokerFloor) takeProfit = roundPrice(entry + safe.tpDist, cfg);
+    } else {
+      if (stopLoss <= entry + safe.minBrokerFloor) stopLoss = roundPrice(entry + safe.slDist, cfg);
+      if (takeProfit >= entry - safe.minBrokerFloor) takeProfit = roundPrice(entry - safe.tpDist, cfg);
+    }
 
     const slDistance = Math.abs(entry - stopLoss);
     const initialRiskUsd = Math.round(slDistance * params.lotSize * cfg.contractSize * 100) / 100;
@@ -715,7 +1095,7 @@ export class ScalpingEngine {
       mt5Ticket: this.executionMode === 'paper' ? this.nextPaperTicket++ : null,
       symbol: cfg.symbol,
       side: params.side,
-      lotSize: Math.max(0.01, Math.min(50, Math.round(params.lotSize * 100) / 100)),
+      lotSize: Math.max(0.001, Math.min(500, Math.round(params.lotSize * 1000) / 1000)),
       entryPrice: entry,
       currentPrice: params.side === 'BUY' ? state.bid : state.ask,
       stopLoss,
@@ -735,8 +1115,10 @@ export class ScalpingEngine {
 
     this.positions.unshift(position);
     state.lastTradeAt = Date.now();
+    this.persistState();
 
     if (this.executionMode === 'mt5_live') {
+      const factor = Math.pow(10, cfg.digits);
       const cmd: Mt5OrderCommand = {
         id: `CMD-${crypto.randomBytes(4).toString('hex').toUpperCase()}`,
         type: 'OPEN',
@@ -746,6 +1128,8 @@ export class ScalpingEngine {
         price: position.entryPrice,
         stopLoss: position.stopLoss,
         takeProfit: position.takeProfit,
+        slDistance: Math.round(Math.max(safe.minBrokerFloor, Math.abs(position.entryPrice - position.stopLoss)) * factor) / factor,
+        tpDistance: Math.round(Math.max(safe.minBrokerFloor, Math.abs(position.takeProfit - position.entryPrice)) * factor) / factor,
         positionId: position.id,
         strategy: strategyLabel,
         createdAt: Date.now(),
@@ -817,6 +1201,7 @@ export class ScalpingEngine {
     }
 
     this.emit('trade_close', trade);
+    this.persistState();
     return trade;
   }
 
@@ -852,6 +1237,7 @@ export class ScalpingEngine {
       this.circuitBreakerReason = null;
     }
     this.botRunning = running;
+    this.persistState();
     return this.computeAccountSnapshot();
   }
 
@@ -863,69 +1249,79 @@ export class ScalpingEngine {
     this.circuitBreakerTripped = false;
     this.circuitBreakerReason = null;
     this.equityCurve = [{ time: Date.now(), equity: this.balance, balance: this.balance }];
+    this.persistState();
     return this.getSnapshot();
   }
 
-  public updateRiskSettings(patch: Partial<RiskSettings>): RiskSettings {
+  public updateRiskSettings(patch: Partial<RiskSettings>, persist = true): RiskSettings {
     const next = { ...this.riskSettings };
-    if (typeof patch.accountBalance === 'number' && Number.isFinite(patch.accountBalance) && patch.accountBalance >= 100) {
-      next.accountBalance = Math.min(10_000_000, patch.accountBalance);
+    if (typeof patch.accountBalance === 'number' && Number.isFinite(patch.accountBalance) && patch.accountBalance >= 1) {
+      next.accountBalance = Math.min(100_000_000, patch.accountBalance);
     }
     if (typeof patch.riskPerTradePct === 'number' && Number.isFinite(patch.riskPerTradePct)) {
-      next.riskPerTradePct = Math.max(0.1, Math.min(5, patch.riskPerTradePct));
+      next.riskPerTradePct = Math.max(0.01, Math.min(100, patch.riskPerTradePct));
     }
     if (typeof patch.fixedLotSize === 'number' && Number.isFinite(patch.fixedLotSize)) {
-      next.fixedLotSize = Math.max(0.01, Math.min(25, patch.fixedLotSize));
+      next.fixedLotSize = Math.max(0.001, Math.min(500, patch.fixedLotSize));
     }
     if (patch.sizingMode === 'dynamic_risk' || patch.sizingMode === 'fixed') {
       next.sizingMode = patch.sizingMode;
     }
     if (typeof patch.slAtrMultiplier === 'number' && Number.isFinite(patch.slAtrMultiplier)) {
-      next.slAtrMultiplier = Math.max(0.5, Math.min(5, patch.slAtrMultiplier));
+      next.slAtrMultiplier = Math.max(0.1, Math.min(50, patch.slAtrMultiplier));
     }
     if (typeof patch.tpAtrMultiplier === 'number' && Number.isFinite(patch.tpAtrMultiplier)) {
-      next.tpAtrMultiplier = Math.max(0.6, Math.min(8, patch.tpAtrMultiplier));
+      next.tpAtrMultiplier = Math.max(0.1, Math.min(50, patch.tpAtrMultiplier));
     }
     if (typeof patch.trailingStopEnabled === 'boolean') next.trailingStopEnabled = patch.trailingStopEnabled;
     if (typeof patch.trailingActivationR === 'number' && Number.isFinite(patch.trailingActivationR)) {
-      next.trailingActivationR = Math.max(0.3, Math.min(4, patch.trailingActivationR));
+      next.trailingActivationR = Math.max(0.05, Math.min(20, patch.trailingActivationR));
     }
     if (typeof patch.trailingStepAtr === 'number' && Number.isFinite(patch.trailingStepAtr)) {
-      next.trailingStepAtr = Math.max(0.3, Math.min(3, patch.trailingStepAtr));
+      next.trailingStepAtr = Math.max(0.05, Math.min(20, patch.trailingStepAtr));
     }
     if (typeof patch.breakEvenEnabled === 'boolean') next.breakEvenEnabled = patch.breakEvenEnabled;
     if (typeof patch.breakEvenTriggerR === 'number' && Number.isFinite(patch.breakEvenTriggerR)) {
-      next.breakEvenTriggerR = Math.max(0.2, Math.min(3, patch.breakEvenTriggerR));
+      next.breakEvenTriggerR = Math.max(0.05, Math.min(20, patch.breakEvenTriggerR));
     }
     if (typeof patch.maxConcurrentTrades === 'number' && Number.isFinite(patch.maxConcurrentTrades)) {
-      next.maxConcurrentTrades = Math.max(1, Math.min(12, Math.round(patch.maxConcurrentTrades)));
+      next.maxConcurrentTrades = Math.max(1, Math.min(100, Math.round(patch.maxConcurrentTrades)));
     }
     if (typeof patch.maxDailyLossUsd === 'number' && Number.isFinite(patch.maxDailyLossUsd)) {
-      next.maxDailyLossUsd = Math.max(50, Math.min(500_000, patch.maxDailyLossUsd));
+      next.maxDailyLossUsd = Math.max(0, Math.min(10_000_000, patch.maxDailyLossUsd));
     }
     if (typeof patch.dailyProfitTargetUsd === 'number' && Number.isFinite(patch.dailyProfitTargetUsd)) {
-      next.dailyProfitTargetUsd = Math.max(100, Math.min(1_000_000, patch.dailyProfitTargetUsd));
+      next.dailyProfitTargetUsd = Math.max(0, Math.min(10_000_000, patch.dailyProfitTargetUsd));
     }
     if (typeof patch.maxSpreadMultiplier === 'number' && Number.isFinite(patch.maxSpreadMultiplier)) {
-      next.maxSpreadMultiplier = Math.max(1.0, Math.min(5.0, patch.maxSpreadMultiplier));
+      next.maxSpreadMultiplier = Math.max(0.5, Math.min(50, patch.maxSpreadMultiplier));
     }
     if (typeof patch.minConfidence === 'number' && Number.isFinite(patch.minConfidence)) {
-      next.minConfidence = Math.max(50, Math.min(95, Math.round(patch.minConfidence)));
+      next.minConfidence = Math.max(1, Math.min(100, Math.round(patch.minConfidence)));
     }
     if (typeof patch.cooldownSec === 'number' && Number.isFinite(patch.cooldownSec)) {
-      next.cooldownSec = Math.max(5, Math.min(300, Math.round(patch.cooldownSec)));
+      next.cooldownSec = Math.max(0, Math.min(86_400, Math.round(patch.cooldownSec)));
     }
     if (patch.activeStrategy && STRATEGY_MAP[patch.activeStrategy]) {
       next.activeStrategy = patch.activeStrategy;
     }
     if (typeof patch.autoCloseOnReversal === 'boolean') next.autoCloseOnReversal = patch.autoCloseOnReversal;
     if (typeof patch.allowHedging === 'boolean') next.allowHedging = patch.allowHedging;
+    if (typeof patch.quickProfitEnabled === 'boolean') next.quickProfitEnabled = patch.quickProfitEnabled;
+    if (typeof patch.quickProfitUsd === 'number' && Number.isFinite(patch.quickProfitUsd)) {
+      next.quickProfitUsd = Math.max(0.01, Math.min(1_000_000, Math.round(patch.quickProfitUsd * 100) / 100));
+    }
+    if (typeof patch.fastCycleEnabled === 'boolean') next.fastCycleEnabled = patch.fastCycleEnabled;
     if (Array.isArray(patch.watchedSymbols)) {
-      const valid = patch.watchedSymbols.filter((s) => typeof s === 'string' && INSTRUMENT_MAP[s]);
-      if (valid.length > 0) next.watchedSymbols = valid;
+      const valid = patch.watchedSymbols
+        .filter((s): s is string => typeof s === 'string')
+        .map((s) => s.toUpperCase())
+        .filter((s) => this.symbols.has(s) || Boolean(INSTRUMENT_MAP[s]));
+      if (valid.length > 0) next.watchedSymbols = Array.from(new Set(valid));
     }
 
     this.riskSettings = next;
+    if (persist) this.persistState();
     return this.riskSettings;
   }
 
@@ -950,7 +1346,7 @@ export class ScalpingEngine {
       const cleanName = typeof payload.customName === 'string' ? payload.customName.trim().slice(0, 48) : '';
       const cleanServer = typeof payload.customServer === 'string' ? payload.customServer.trim().slice(0, 64) : '';
       this.selectedBrokerName = cleanName || profile.name;
-      this.selectedBrokerServer = cleanServer || profile.sampleServer;
+      this.selectedBrokerServer = cleanServer || '';
     } else {
       this.selectedBrokerName = profile.name;
       const cleanServer = typeof payload.customServer === 'string' ? payload.customServer.trim().slice(0, 64) : '';
@@ -961,29 +1357,148 @@ export class ScalpingEngine {
     } else {
       this.symbolSuffix = profile.symbolSuffix;
     }
+    this.persistState();
     return this.getMt5Status();
   }
 
   public setExecutionMode(mode: ExecutionMode): Mt5BridgeStatus {
     this.executionMode = mode;
+    this.persistState();
     return this.getMt5Status();
   }
 
-  public getMt5Token(): string {
-    return this.mt5Token;
+  private normalizeTokenInput(raw: string | undefined): string {
+    if (!raw || typeof raw !== 'string') return '';
+    let s = raw.replace(/[\r\n\t]/g, '').trim();
+    // Strip accidental matching outer quotes copied from terminals or .env files
+    if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+      s = s.slice(1, -1).trim();
+    }
+    return s;
   }
 
-  public rotateMt5Token(): string {
-    this.mt5Token = crypto.randomBytes(20).toString('hex');
-    return this.mt5Token;
+  private hashToken(token: string): Buffer {
+    return crypto.createHash('sha256').update(token, 'utf8').digest();
+  }
+
+  public getMt5Token(): string {
+    return this.mt5Token || '';
+  }
+
+  public hasTokenInMemory(): boolean {
+    return this.mt5Token !== null && this.mt5Token.length > 0;
+  }
+
+  public rotateMt5Token(graceMs = 10 * 60_000): string {
+    // Keep previous token hash valid for a grace window so active MT5 charts don't immediately break
+    this.previousTokenHash = this.mt5TokenHash;
+    this.previousTokenGraceUntil = Date.now() + Math.max(0, graceMs);
+    const fresh = crypto.randomBytes(20).toString('hex');
+    this.mt5Token = fresh;
+    this.mt5TokenHash = this.hashToken(fresh);
+    this.mt5TokenLen = fresh.length;
+    this.mt5TokenPrefix4 = fresh.slice(0, 4);
+    this.mt5TokenSource = 'rotated';
+    this.usingEnvSecret = false;
+    this.persistState();
+    return fresh;
+  }
+
+  public setCustomMt5Token(rawToken: string, graceMs = 10 * 60_000): string {
+    const clean = this.normalizeTokenInput(rawToken);
+    if (clean.length < 12 || clean.length > 128) {
+      throw new Error('Custom X-MT5-Token must be between 12 and 128 characters.');
+    }
+    this.previousTokenHash = this.mt5TokenHash;
+    this.previousTokenGraceUntil = Date.now() + Math.max(0, graceMs);
+    this.mt5Token = clean;
+    this.mt5TokenHash = this.hashToken(clean);
+    this.mt5TokenLen = clean.length;
+    this.mt5TokenPrefix4 = clean.slice(0, 4);
+    this.mt5TokenSource = 'custom';
+    this.usingEnvSecret = false;
+    this.persistState();
+    return clean;
+  }
+
+  public verifyMt5TokenDetailed(provided: string | undefined): {
+    ok: boolean;
+    usedGraceToken: boolean;
+    hasHeader: boolean;
+    tokenLen: number;
+    prefix4: string;
+    expectedLen: number;
+    graceActive: boolean;
+    failureReason: string | null;
+  } {
+    const cleaned = this.normalizeTokenInput(provided);
+    const hasHeader = Boolean(provided && typeof provided === 'string' && provided.length > 0);
+    const graceActive =
+      this.previousTokenHash !== null &&
+      this.previousTokenGraceUntil !== null &&
+      Date.now() < this.previousTokenGraceUntil;
+    const prefix4 = cleaned.length > 0 ? cleaned.slice(0, Math.min(4, cleaned.length)) : '';
+    const expectedLen = this.mt5TokenLen;
+
+    if (!cleaned) {
+      return {
+        ok: false,
+        usedGraceToken: false,
+        hasHeader,
+        tokenLen: 0,
+        prefix4: '',
+        expectedLen,
+        graceActive,
+        failureReason: 'Missing or empty X-MT5-Token header',
+      };
+    }
+
+    const candidateHash = this.hashToken(cleaned);
+    if (crypto.timingSafeEqual(candidateHash, this.mt5TokenHash)) {
+      return {
+        ok: true,
+        usedGraceToken: false,
+        hasHeader,
+        tokenLen: cleaned.length,
+        prefix4,
+        expectedLen,
+        graceActive,
+        failureReason: null,
+      };
+    }
+
+    if (graceActive && this.previousTokenHash && crypto.timingSafeEqual(candidateHash, this.previousTokenHash)) {
+      return {
+        ok: true,
+        usedGraceToken: true,
+        hasHeader,
+        tokenLen: cleaned.length,
+        prefix4,
+        expectedLen,
+        graceActive,
+        failureReason: null,
+      };
+    }
+
+    const hint =
+      cleaned.length !== expectedLen
+        ? `Token length mismatch (received ${cleaned.length} chars, server expects ${expectedLen} chars from ${this.mt5TokenSource} secret)`
+        : `Token digest mismatch (prefix "${prefix4}..." does not match active ${this.mt5TokenSource} token)`;
+
+    return {
+      ok: false,
+      usedGraceToken: false,
+      hasHeader,
+      tokenLen: cleaned.length,
+      prefix4,
+      expectedLen,
+      graceActive,
+      failureReason: hint,
+    };
   }
 
   public verifyMt5Token(provided: string | undefined): boolean {
-    if (!provided || typeof provided !== 'string') return false;
-    const a = Buffer.from(provided.trim(), 'utf8');
-    const b = Buffer.from(this.mt5Token, 'utf8');
-    if (a.length !== b.length) return false;
-    return crypto.timingSafeEqual(a, b);
+    return this.verifyMt5TokenDetailed(provided).ok;
   }
 
   public recordMt5Rejection(reason: string): void {
@@ -1009,7 +1524,65 @@ export class ScalpingEngine {
     if (typeof payload.pingMs === 'number' && Number.isFinite(payload.pingMs)) this.mt5PingMs = Math.max(0, Math.round(payload.pingMs));
   }
 
+  public setExpectedMt5Account(payload: { login?: string; server?: string }): Mt5BridgeStatus {
+    const cleanLogin = typeof payload.login === 'string' ? payload.login.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32) : '';
+    const cleanServer = typeof payload.server === 'string' ? payload.server.trim().slice(0, 64) : '';
+    this.expectedAccountLogin = cleanLogin || null;
+    this.expectedBrokerServer = cleanServer || null;
+    if (cleanServer) {
+      this.selectedBrokerServer = cleanServer;
+      // Auto-match broker preset from server string (e.g. "Deriv-Demo" -> Deriv)
+      const lower = cleanServer.toLowerCase();
+      const matchedBroker = MT5_BROKERS.find((b) => {
+        if (b.id === 'custom_mt5') return false;
+        const cleanName = b.name.toLowerCase().replace(/[^a-z0-9]/g, '');
+        const cleanId = b.id.toLowerCase().replace(/[^a-z0-9]/g, '');
+        const srvPrefix = b.sampleServer.toLowerCase().split(/[-_\s]/)[0];
+        return (
+          (srvPrefix.length >= 2 && lower.includes(srvPrefix)) ||
+          (cleanId.length >= 3 && lower.includes(cleanId)) ||
+          (cleanName.length >= 3 && lower.includes(cleanName))
+        );
+      });
+      if (matchedBroker) {
+        this.selectedBrokerId = matchedBroker.id;
+        this.selectedBrokerName = matchedBroker.name;
+      }
+    }
+    this.persistState();
+    return this.getMt5Status();
+  }
+
+  private evaluateAccountMatch(): { matched: boolean | null; message: string | null } {
+    if (!this.expectedAccountLogin && !this.expectedBrokerServer) {
+      return { matched: null, message: null };
+    }
+    if (!this.mt5AccountLogin && !this.mt5BrokerServer) {
+      return { matched: null, message: null };
+    }
+    const loginMismatch =
+      this.expectedAccountLogin !== null &&
+      (this.mt5AccountLogin ?? '').trim().toLowerCase() !== this.expectedAccountLogin.toLowerCase();
+    const serverMismatch =
+      this.expectedBrokerServer !== null &&
+      (this.mt5BrokerServer ?? '').trim().toLowerCase() !== this.expectedBrokerServer.toLowerCase();
+
+    if (loginMismatch || serverMismatch) {
+      const actual = `${this.mt5AccountLogin ?? 'Unknown'} @ ${this.mt5BrokerServer ?? 'Unknown'}`;
+      const expected = `${this.expectedAccountLogin ?? 'Any'} @ ${this.expectedBrokerServer ?? 'Any'}`;
+      return {
+        matched: false,
+        message: `Connected EA reports ${actual}, expected ${expected}. Orders paused until matched.`,
+      };
+    }
+    return { matched: true, message: null };
+  }
+
   public dequeuePendingMt5Commands(): Mt5OrderCommand[] {
+    const match = this.evaluateAccountMatch();
+    if (match.matched === false) {
+      return [];
+    }
     const queued = this.mt5Commands.filter((c) => c.status === 'queued');
     for (const c of queued) c.status = 'dispatched';
     return queued;
@@ -1045,14 +1618,33 @@ export class ScalpingEngine {
     return cmd;
   }
 
+  public getQuickProfitTargetForMt5(): number {
+    if (!this.riskSettings.quickProfitEnabled) return 0;
+    return Math.max(0, Number(this.riskSettings.quickProfitUsd) || 0);
+  }
+
+  public redactSnapshotForRole(snapshot: BotSnapshot, _role: 'admin' | 'trader'): BotSnapshot {
+    // Each user now has a strictly isolated private engine, so their own snapshot is never cross-shared.
+    return snapshot;
+  }
+
   public getMt5Status(): Mt5BridgeStatus {
     const connected = this.mt5LastHeartbeatAt !== null && Date.now() - this.mt5LastHeartbeatAt < 15_000;
-    const hint = `${this.mt5Token.slice(0, 4)}••••${this.mt5Token.slice(-4)}`;
+    const match = this.evaluateAccountMatch();
+    const hint = this.mt5Token
+      ? `${this.mt5Token.slice(0, 4)}••••${this.mt5Token.slice(-4)}`
+      : this.mt5TokenPrefix4
+        ? `${this.mt5TokenPrefix4}•••• (hashed)`
+        : '•••• (hashed)';
     return {
       connected,
       mode: this.executionMode,
       accountLogin: this.mt5AccountLogin,
       brokerServer: this.mt5BrokerServer,
+      expectedAccountLogin: this.expectedAccountLogin,
+      expectedBrokerServer: this.expectedBrokerServer,
+      accountMatched: connected ? match.matched : null,
+      accountMismatchMessage: connected ? match.message : null,
       accountEquity: this.mt5AccountEquity,
       accountBalance: this.mt5AccountBalance,
       accountLeverage: this.mt5AccountLeverage,
@@ -1069,6 +1661,13 @@ export class ScalpingEngine {
       lastRejectedAt: this.lastRejectedAt,
       lastRejectedReason: this.lastRejectedReason,
       usingEnvSecret: this.usingEnvSecret,
+      tokenLength: this.mt5TokenLen,
+      tokenSource: this.mt5TokenSource,
+      tokenAvailable: this.hasTokenInMemory(),
+      rotationGraceUntil:
+        this.previousTokenGraceUntil && Date.now() < this.previousTokenGraceUntil
+          ? this.previousTokenGraceUntil
+          : null,
     };
   }
 
@@ -1278,6 +1877,7 @@ export class ScalpingEngine {
       signals: this.signals.slice(0, 30),
       equityCurve: this.equityCurve.slice(-120),
       mt5: this.getMt5Status(),
+      instruments: this.getInstruments(),
       serverTime: Date.now(),
     };
   }

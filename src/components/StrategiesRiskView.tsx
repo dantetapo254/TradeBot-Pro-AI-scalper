@@ -1,22 +1,110 @@
-import { useEffect, useState } from 'react';
-import { Check, Loader2, Play } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { Check, Loader2, Play, Plus, Zap } from 'lucide-react';
 import { INSTRUMENTS, STRATEGIES } from '../lib/instruments';
 import { formatUsd } from '../lib/format';
 import { EquityCurveChart } from './EquityCurveChart';
-import type { BacktestResult, BotSnapshot, RiskSettings, StrategyId, Timeframe } from '../types/trading';
+import type {
+  AssetCategory,
+  BacktestResult,
+  BotSnapshot,
+  RiskSettings,
+  StrategyId,
+  Timeframe,
+} from '../types/trading';
 
 interface StrategiesRiskViewProps {
   snapshot: BotSnapshot;
   onSaveSettings: (patch: Partial<RiskSettings>) => Promise<void>;
+  onAddCustomInstrument: (payload: {
+    symbol: string;
+    name?: string;
+    mt5Symbol?: string;
+    category: AssetCategory;
+  }) => Promise<void>;
+  apiFetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 }
 
-export function StrategiesRiskView({ snapshot, onSaveSettings }: StrategiesRiskViewProps) {
+const LOT_PRESETS = [0.01, 0.05, 0.1, 0.25, 0.5, 1.0];
+const RISK_PCT_PRESETS = [0.25, 0.5, 1.0, 2.0];
+const QUICK_PROFIT_PRESETS = [2, 5, 8, 15, 25];
+const ASSET_FILTERS: ('All' | AssetCategory)[] = [
+  'All',
+  'Forex',
+  'Synthetics',
+  'Commodities',
+  'Indices',
+  'Stocks',
+  'Crypto',
+];
+
+type NumericFieldKey =
+  | 'quickProfitUsd'
+  | 'accountBalance'
+  | 'fixedLotSize'
+  | 'riskPerTradePct'
+  | 'slAtrMultiplier'
+  | 'tpAtrMultiplier'
+  | 'maxConcurrentTrades'
+  | 'breakEvenTriggerR'
+  | 'trailingActivationR'
+  | 'trailingStepAtr'
+  | 'dailyProfitTargetUsd'
+  | 'minConfidence'
+  | 'cooldownSec'
+  | 'maxSpreadMultiplier';
+
+function toNumericStrings(rs: RiskSettings): Record<NumericFieldKey, string> {
+  return {
+    quickProfitUsd: String(rs.quickProfitUsd ?? ''),
+    accountBalance: String(rs.accountBalance ?? ''),
+    fixedLotSize: String(rs.fixedLotSize ?? ''),
+    riskPerTradePct: String(rs.riskPerTradePct ?? ''),
+    slAtrMultiplier: String(rs.slAtrMultiplier ?? ''),
+    tpAtrMultiplier: String(rs.tpAtrMultiplier ?? ''),
+    maxConcurrentTrades: String(rs.maxConcurrentTrades ?? ''),
+    breakEvenTriggerR: String(rs.breakEvenTriggerR ?? ''),
+    trailingActivationR: String(rs.trailingActivationR ?? ''),
+    trailingStepAtr: String(rs.trailingStepAtr ?? ''),
+    dailyProfitTargetUsd: String(rs.dailyProfitTargetUsd ?? ''),
+    minConfidence: String(rs.minConfidence ?? ''),
+    cooldownSec: String(rs.cooldownSec ?? ''),
+    maxSpreadMultiplier: String(rs.maxSpreadMultiplier ?? ''),
+  };
+}
+
+function clampOrFallback(raw: string, fallback: number, min: number, max: number, roundInt = false): number {
+  const parsed = raw.trim() === '' ? fallback : Number(raw);
+  const base = Number.isFinite(parsed) ? parsed : fallback;
+  const clamped = Math.min(max, Math.max(min, base));
+  return roundInt ? Math.round(clamped) : clamped;
+}
+
+export function StrategiesRiskView({
+  snapshot,
+  onSaveSettings,
+  onAddCustomInstrument,
+  apiFetch,
+}: StrategiesRiskViewProps) {
   const [draft, setDraft] = useState<RiskSettings>(snapshot.riskSettings);
+  const [numInputs, setNumInputs] = useState<Record<NumericFieldKey, string>>(() =>
+    toNumericStrings(snapshot.riskSettings)
+  );
   const [saving, setSaving] = useState(false);
   const [savedToast, setSavedToast] = useState(false);
 
+  // Symbol selection & custom currency/symbol form
+  const [assetFilter, setAssetFilter] = useState<'All' | AssetCategory>('All');
+  const [newSym, setNewSym] = useState('');
+  const [newMt5Sym, setNewMt5Sym] = useState('');
+  const [newCategory, setNewCategory] = useState<AssetCategory>('Forex');
+  const [addingSym, setAddingSym] = useState(false);
+
   // Backtest controls
-  const [btSymbol, setBtSymbol] = useState('NVDA');
+  const availableInstruments = snapshot.instruments && snapshot.instruments.length > 0
+    ? snapshot.instruments
+    : INSTRUMENTS;
+
+  const [btSymbol, setBtSymbol] = useState(availableInstruments[0]?.symbol || 'EURUSD');
   const [btTimeframe, setBtTimeframe] = useState<Timeframe>('1m');
   const [btStrategy, setBtStrategy] = useState<StrategyId>(snapshot.riskSettings.activeStrategy);
   const [btLoading, setBtLoading] = useState(false);
@@ -24,12 +112,46 @@ export function StrategiesRiskView({ snapshot, onSaveSettings }: StrategiesRiskV
 
   useEffect(() => {
     setDraft(snapshot.riskSettings);
+    setNumInputs(toNumericStrings(snapshot.riskSettings));
   }, [snapshot.riskSettings]);
+
+  const setNumField = (key: NumericFieldKey, value: string) => {
+    setNumInputs((prev) => ({ ...prev, [key]: value }));
+    const parsed = Number(value);
+    if (value.trim() !== '' && Number.isFinite(parsed)) {
+      setDraft((prev) => ({ ...prev, [key]: parsed }));
+    }
+  };
+
+  const filteredInstruments = useMemo(() => {
+    if (assetFilter === 'All') return availableInstruments;
+    return availableInstruments.filter((i) => i.category === assetFilter);
+  }, [availableInstruments, assetFilter]);
 
   const handleSave = async () => {
     setSaving(true);
     try {
-      await onSaveSettings(draft);
+      const payload: RiskSettings = {
+        ...draft,
+        quickProfitUsd: clampOrFallback(numInputs.quickProfitUsd, draft.quickProfitUsd, 0.01, 1_000_000),
+        accountBalance: clampOrFallback(numInputs.accountBalance, draft.accountBalance, 1, 100_000_000),
+        fixedLotSize: clampOrFallback(numInputs.fixedLotSize, draft.fixedLotSize, 0.001, 500),
+        riskPerTradePct: clampOrFallback(numInputs.riskPerTradePct, draft.riskPerTradePct, 0.01, 100),
+        slAtrMultiplier: clampOrFallback(numInputs.slAtrMultiplier, draft.slAtrMultiplier, 0.1, 50),
+        tpAtrMultiplier: clampOrFallback(numInputs.tpAtrMultiplier, draft.tpAtrMultiplier, 0.1, 50),
+        maxConcurrentTrades: clampOrFallback(numInputs.maxConcurrentTrades, draft.maxConcurrentTrades, 1, 100, true),
+        breakEvenTriggerR: clampOrFallback(numInputs.breakEvenTriggerR, draft.breakEvenTriggerR, 0.05, 20),
+        trailingActivationR: clampOrFallback(numInputs.trailingActivationR, draft.trailingActivationR, 0.05, 20),
+        trailingStepAtr: clampOrFallback(numInputs.trailingStepAtr, draft.trailingStepAtr, 0.05, 20),
+        maxDailyLossUsd: 0,
+        dailyProfitTargetUsd: clampOrFallback(numInputs.dailyProfitTargetUsd, draft.dailyProfitTargetUsd, 0, 10_000_000),
+        minConfidence: clampOrFallback(numInputs.minConfidence, draft.minConfidence, 1, 100),
+        cooldownSec: clampOrFallback(numInputs.cooldownSec, draft.cooldownSec, 0, 86_400),
+        maxSpreadMultiplier: clampOrFallback(numInputs.maxSpreadMultiplier, draft.maxSpreadMultiplier, 0.5, 50),
+      };
+      await onSaveSettings(payload);
+      setDraft(payload);
+      setNumInputs(toNumericStrings(payload));
       setSavedToast(true);
       setTimeout(() => setSavedToast(false), 2200);
     } finally {
@@ -50,17 +172,41 @@ export function StrategiesRiskView({ snapshot, onSaveSettings }: StrategiesRiskV
     });
   };
 
+  const selectCategoryGroup = (cat: AssetCategory) => {
+    const group = availableInstruments.filter((i) => i.category === cat).map((i) => i.symbol);
+    if (group.length === 0) return;
+    setDraft((prev) => ({
+      ...prev,
+      watchedSymbols: group,
+    }));
+  };
+
+  const handleAddSymbol = async () => {
+    if (!newSym.trim()) return;
+    setAddingSym(true);
+    try {
+      await onAddCustomInstrument({
+        symbol: newSym.trim().toUpperCase(),
+        mt5Symbol: newMt5Sym.trim() || newSym.trim().toUpperCase(),
+        category: newCategory,
+      });
+      setNewSym('');
+      setNewMt5Sym('');
+    } finally {
+      setAddingSym(false);
+    }
+  };
+
   const runBacktest = async () => {
     setBtLoading(true);
     try {
-      const res = await fetch('/api/backtest', {
+      const res = await apiFetch('/api/backtest', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ symbol: btSymbol, timeframe: btTimeframe, strategy: btStrategy }),
       });
       if (res.ok) {
-        const data = (await res.json()) as BacktestResult;
-        setBtResult(data);
+        setBtResult((await res.json()) as BacktestResult);
       }
     } finally {
       setBtLoading(false);
@@ -71,9 +217,11 @@ export function StrategiesRiskView({ snapshot, onSaveSettings }: StrategiesRiskV
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-lg font-semibold text-slate-900 dark:text-white">Strategies &amp; Risk Management</h2>
+          <h2 className="text-lg font-semibold text-slate-900 dark:text-white">
+            Strategies, Lots &amp; Symbols
+          </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Select the active automated scalping algorithm, tune dynamic risk rules, and validate on live candles.
+            Configure your own lot size, risk rules, strategy, and exact currency pairs or indices to trade automatically.
           </p>
         </div>
 
@@ -83,8 +231,488 @@ export function StrategiesRiskView({ snapshot, onSaveSettings }: StrategiesRiskV
           className="inline-flex items-center gap-1.5 rounded-md bg-slate-900 dark:bg-sky-600 hover:bg-slate-800 dark:hover:bg-sky-500 disabled:opacity-60 text-white px-4 py-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
         >
           {savedToast ? <Check className="w-3.5 h-3.5" /> : null}
-          {saving ? 'Saving...' : savedToast ? 'Settings Applied' : 'Save Risk Settings'}
+          {saving ? 'Saving...' : savedToast ? 'Settings Saved' : 'Save Settings'}
         </button>
+      </div>
+
+      {/* Fast Small-Profit Scalping Cycle Card */}
+      <div className="rounded-lg border border-emerald-200/80 dark:border-emerald-900/60 bg-white dark:bg-[#0f141f] p-5 space-y-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <Zap className="w-5 h-5 mt-0.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+                Fast Small-Profit Cycle
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Closes trades the moment a small profit target is reached (both locally and on live MT5 charts), then cycles immediately into the next setup.
+              </p>
+            </div>
+          </div>
+          <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={Boolean(draft.quickProfitEnabled)}
+              onChange={(e) => setDraft((p) => ({ ...p, quickProfitEnabled: e.target.checked }))}
+              className="w-4 h-4 accent-emerald-600"
+            />
+            {draft.quickProfitEnabled ? 'Collector Active' : 'Disabled'}
+          </label>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end text-xs">
+          <label className="sm:col-span-4 block">
+            <span className="text-slate-600 dark:text-slate-400 block mb-1">Quick Profit Target per Trade ($)</span>
+            <input
+              type="number"
+              min="0.01"
+              max="1000000"
+              step="any"
+              value={numInputs.quickProfitUsd}
+              onChange={(e) => setNumField('quickProfitUsd', e.target.value)}
+              className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono tabular-nums text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-500"
+            />
+          </label>
+          <div className="sm:col-span-5 flex flex-wrap gap-1.5">
+            {QUICK_PROFIT_PRESETS.map((amt) => (
+              <button
+                key={amt}
+                type="button"
+                onClick={() => {
+                  setDraft((p) => ({ ...p, quickProfitEnabled: true, quickProfitUsd: amt }));
+                  setNumInputs((p) => ({ ...p, quickProfitUsd: String(amt) }));
+                }}
+                className={`px-2.5 py-2 rounded text-[11px] font-mono border transition-colors ${
+                  Number(numInputs.quickProfitUsd) === amt && draft.quickProfitEnabled
+                    ? 'border-emerald-500 bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300'
+                    : 'border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400'
+                }`}
+              >
+                +${amt}
+              </button>
+            ))}
+          </div>
+          <label className="sm:col-span-3 flex items-center justify-between gap-2 rounded border border-slate-200 dark:border-slate-700 px-3 py-2 cursor-pointer">
+            <span className="text-slate-700 dark:text-slate-300 font-medium">Rapid Re-Entry</span>
+            <input
+              type="checkbox"
+              checked={Boolean(draft.fastCycleEnabled)}
+              onChange={(e) => setDraft((p) => ({ ...p, fastCycleEnabled: e.target.checked }))}
+              className="w-4 h-4 accent-emerald-600"
+            />
+          </label>
+        </div>
+      </div>
+
+      {/* Auto-Trade Currencies & Custom Symbols Card */}
+      <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f141f] p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+              Currencies &amp; Symbols to Auto-Trade ({draft.watchedSymbols.length} enabled)
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              Select the exact Forex pairs, synthetics, metals, indices, stocks, or crypto the bot is allowed to trade.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+            <button
+              type="button"
+              onClick={() => selectCategoryGroup('Forex')}
+              className="rounded border border-slate-200 dark:border-slate-700 px-2.5 py-1 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300"
+            >
+              Forex Only
+            </button>
+            <button
+              type="button"
+              onClick={() => selectCategoryGroup('Synthetics')}
+              className="rounded border border-slate-200 dark:border-slate-700 px-2.5 py-1 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300"
+            >
+              Deriv Synthetics
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                setDraft((p) => ({ ...p, watchedSymbols: availableInstruments.map((i) => i.symbol) }))
+              }
+              className="rounded border border-slate-200 dark:border-slate-700 px-2.5 py-1 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300"
+            >
+              Select All
+            </button>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1 overflow-x-auto pb-0.5">
+          {ASSET_FILTERS.map((cat) => (
+            <button
+              key={cat}
+              type="button"
+              onClick={() => setAssetFilter(cat)}
+              className={`px-2.5 py-1 text-[11px] font-medium rounded whitespace-nowrap shrink-0 transition-colors ${
+                assetFilter === cat
+                  ? 'bg-slate-900 text-white dark:bg-sky-600'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400'
+              }`}
+            >
+              {cat}
+            </button>
+          ))}
+        </div>
+
+        <div className="flex flex-wrap gap-1.5">
+          {filteredInstruments.map((inst) => {
+            const on = draft.watchedSymbols.includes(inst.symbol);
+            return (
+              <button
+                key={inst.symbol}
+                type="button"
+                onClick={() => toggleWatched(inst.symbol)}
+                className={`px-3 py-1.5 rounded-md text-xs font-medium border transition-colors flex items-center gap-1.5 ${
+                  on
+                    ? 'border-sky-500 bg-sky-50 text-sky-700 dark:bg-sky-950/40 dark:text-sky-300'
+                    : 'border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                }`}
+              >
+                <span className="font-mono font-semibold">{inst.symbol}</span>
+                {on && <Check className="w-3 h-3" />}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Add Custom Symbol Row */}
+        <div className="pt-3 border-t border-slate-100 dark:border-slate-800 grid grid-cols-1 sm:grid-cols-12 gap-2 items-end text-xs">
+          <label className="sm:col-span-3 block">
+            <span className="text-slate-500 dark:text-slate-400 block mb-1">Add Custom Pair / Symbol</span>
+            <input
+              type="text"
+              placeholder="e.g. EURGBP, NZDUSD, XAGUSD"
+              value={newSym}
+              onChange={(e) => setNewSym(e.target.value)}
+              className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 font-mono text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-sky-500"
+            />
+          </label>
+          <label className="sm:col-span-4 block">
+            <span className="text-slate-500 dark:text-slate-400 block mb-1">Exact MT5 Broker Symbol (optional)</span>
+            <input
+              type="text"
+              placeholder="e.g. Volatility 50 Index or EURGBP.r"
+              value={newMt5Sym}
+              onChange={(e) => setNewMt5Sym(e.target.value)}
+              className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 font-mono text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-sky-500"
+            />
+          </label>
+          <label className="sm:col-span-3 block">
+            <span className="text-slate-500 dark:text-slate-400 block mb-1">Category</span>
+            <select
+              value={newCategory}
+              onChange={(e) => setNewCategory(e.target.value as AssetCategory)}
+              className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-slate-900 dark:text-white"
+            >
+              <option value="Forex">Forex</option>
+              <option value="Synthetics">Synthetics</option>
+              <option value="Commodities">Commodities</option>
+              <option value="Indices">Indices</option>
+              <option value="Stocks">Stocks</option>
+              <option value="Crypto">Crypto</option>
+            </select>
+          </label>
+          <button
+            type="button"
+            onClick={handleAddSymbol}
+            disabled={addingSym || !newSym.trim()}
+            className="sm:col-span-2 inline-flex items-center justify-center gap-1 rounded bg-slate-900 dark:bg-sky-600 hover:bg-slate-800 dark:hover:bg-sky-500 disabled:opacity-50 text-white px-3 py-1.5 font-semibold whitespace-nowrap"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            {addingSym ? 'Adding...' : 'Add'}
+          </button>
+        </div>
+      </div>
+
+      {/* Risk Controls Form */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f141f] p-5 space-y-4">
+          <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+            Position Sizing &amp; Lot Controls
+          </h3>
+
+          <div className="flex items-center gap-1 p-0.5 rounded-md bg-slate-100 dark:bg-slate-800 w-fit">
+            <button
+              type="button"
+              onClick={() => setDraft((p) => ({ ...p, sizingMode: 'fixed' }))}
+              className={`px-3 py-1.5 text-xs font-medium rounded transition-colors ${
+                draft.sizingMode === 'fixed'
+                  ? 'bg-white dark:bg-slate-950 text-slate-900 dark:text-white shadow-sm'
+                  : 'text-slate-600 dark:text-slate-400'
+              }`}
+            >
+              Fixed Lot Size
+            </button>
+            <button
+              type="button"
+              onClick={() => setDraft((p) => ({ ...p, sizingMode: 'dynamic_risk' }))}
+              className={`px-3 py-1.5 text-xs font-medium rounded transition-colors ${
+                draft.sizingMode === 'dynamic_risk'
+                  ? 'bg-white dark:bg-slate-950 text-slate-900 dark:text-white shadow-sm'
+                  : 'text-slate-600 dark:text-slate-400'
+              }`}
+            >
+              Dynamic Risk %
+            </button>
+          </div>
+
+          <label className="block text-xs">
+            <span className="text-slate-600 dark:text-slate-400 block mb-1">
+              Account Balance ($) <span className="text-slate-400">(used for % risk calculation)</span>
+            </span>
+            <input
+              type="number"
+              min="1"
+              max="100000000"
+              step="any"
+              value={numInputs.accountBalance}
+              onChange={(e) => setNumField('accountBalance', e.target.value)}
+              className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono tabular-nums text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-sky-500"
+            />
+          </label>
+
+          {draft.sizingMode === 'fixed' ? (
+            <div className="space-y-2 text-xs">
+              <label className="block">
+                <span className="text-slate-600 dark:text-slate-400 block mb-1">
+                  Your Fixed Lot Size (used for both auto &amp; quick manual orders)
+                </span>
+                <input
+                  type="number"
+                  min="0.001"
+                  max="500"
+                  step="any"
+                  value={numInputs.fixedLotSize}
+                  onChange={(e) => setNumField('fixedLotSize', e.target.value)}
+                  className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono tabular-nums text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-sky-500"
+                />
+              </label>
+              <div className="flex flex-wrap gap-1.5">
+                {LOT_PRESETS.map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => setNumField('fixedLotSize', String(preset))}
+                    className={`px-2 py-1 rounded text-[11px] font-mono border ${
+                      Number(numInputs.fixedLotSize) === preset
+                        ? 'border-sky-500 bg-sky-50 text-sky-700 dark:bg-sky-950/40 dark:text-sky-300'
+                        : 'border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400'
+                    }`}
+                  >
+                    {preset.toFixed(2)}
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-2 text-xs">
+              <label className="block">
+                <span className="text-slate-600 dark:text-slate-400 block mb-1">Risk per Trade (%)</span>
+                <input
+                  type="number"
+                  min="0.01"
+                  max="100"
+                  step="any"
+                  value={numInputs.riskPerTradePct}
+                  onChange={(e) => setNumField('riskPerTradePct', e.target.value)}
+                  className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono tabular-nums text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-sky-500"
+                />
+              </label>
+              <div className="flex flex-wrap gap-1.5">
+                {RISK_PCT_PRESETS.map((pct) => (
+                  <button
+                    key={pct}
+                    type="button"
+                    onClick={() => setNumField('riskPerTradePct', String(pct))}
+                    className={`px-2 py-1 rounded text-[11px] font-mono border ${
+                      Number(numInputs.riskPerTradePct) === pct
+                        ? 'border-sky-500 bg-sky-50 text-sky-700 dark:bg-sky-950/40 dark:text-sky-300'
+                        : 'border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400'
+                    }`}
+                  >
+                    {pct.toFixed(pct < 1 ? 2 : 1)}%
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 text-xs">
+            <label className="block">
+              <span className="text-slate-600 dark:text-slate-400 block mb-1">SL (ATR ×)</span>
+              <input
+                type="number"
+                min="0.1"
+                max="50"
+                step="any"
+                value={numInputs.slAtrMultiplier}
+                onChange={(e) => setNumField('slAtrMultiplier', e.target.value)}
+                className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono tabular-nums text-slate-900 dark:text-white"
+              />
+            </label>
+            <label className="block">
+              <span className="text-slate-600 dark:text-slate-400 block mb-1">TP (ATR ×)</span>
+              <input
+                type="number"
+                min="0.1"
+                max="50"
+                step="any"
+                value={numInputs.tpAtrMultiplier}
+                onChange={(e) => setNumField('tpAtrMultiplier', e.target.value)}
+                className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono tabular-nums text-slate-900 dark:text-white"
+              />
+            </label>
+            <label className="block">
+              <span className="text-slate-600 dark:text-slate-400 block mb-1">Max Trades</span>
+              <input
+                type="number"
+                min="1"
+                max="100"
+                step="1"
+                value={numInputs.maxConcurrentTrades}
+                onChange={(e) => setNumField('maxConcurrentTrades', e.target.value)}
+                className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono tabular-nums text-slate-900 dark:text-white"
+              />
+            </label>
+            <label className="block">
+              <span className="text-slate-600 dark:text-slate-400 block mb-1">BE Trigger (R)</span>
+              <input
+                type="number"
+                min="0.05"
+                max="20"
+                step="any"
+                value={numInputs.breakEvenTriggerR}
+                onChange={(e) => setNumField('breakEvenTriggerR', e.target.value)}
+                className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono tabular-nums text-slate-900 dark:text-white"
+              />
+            </label>
+            <label className="block">
+              <span className="text-slate-600 dark:text-slate-400 block mb-1">Trail Start (R)</span>
+              <input
+                type="number"
+                min="0.05"
+                max="20"
+                step="any"
+                value={numInputs.trailingActivationR}
+                onChange={(e) => setNumField('trailingActivationR', e.target.value)}
+                className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono tabular-nums text-slate-900 dark:text-white"
+              />
+            </label>
+            <label className="block">
+              <span className="text-slate-600 dark:text-slate-400 block mb-1">Trail Step (ATR)</span>
+              <input
+                type="number"
+                min="0.05"
+                max="20"
+                step="any"
+                value={numInputs.trailingStepAtr}
+                onChange={(e) => setNumField('trailingStepAtr', e.target.value)}
+                className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono tabular-nums text-slate-900 dark:text-white"
+              />
+            </label>
+          </div>
+        </div>
+
+        <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f141f] p-5 space-y-4">
+          <h3 className="text-sm font-semibold text-slate-900 dark:text-white">Entry Filters &amp; Trade Management</h3>
+
+          <div className="grid grid-cols-2 gap-3 text-xs">
+            <label className="block col-span-2">
+              <span className="text-slate-600 dark:text-slate-400 block mb-1">
+                Daily Profit Lock ($) <span className="text-slate-400">(0 = no limit)</span>
+              </span>
+              <input
+                type="number"
+                min="0"
+                max="10000000"
+                step="any"
+                value={numInputs.dailyProfitTargetUsd}
+                onChange={(e) => setNumField('dailyProfitTargetUsd', e.target.value)}
+                className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono tabular-nums text-slate-900 dark:text-white"
+              />
+            </label>
+            <label className="block">
+              <span className="text-slate-600 dark:text-slate-400 block mb-1">Min Confidence (%)</span>
+              <input
+                type="number"
+                min="1"
+                max="100"
+                step="any"
+                value={numInputs.minConfidence}
+                onChange={(e) => setNumField('minConfidence', e.target.value)}
+                className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono tabular-nums text-slate-900 dark:text-white"
+              />
+            </label>
+            <label className="block">
+              <span className="text-slate-600 dark:text-slate-400 block mb-1">Symbol Cooldown (sec)</span>
+              <input
+                type="number"
+                min="0"
+                max="86400"
+                step="any"
+                value={numInputs.cooldownSec}
+                onChange={(e) => setNumField('cooldownSec', e.target.value)}
+                className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono tabular-nums text-slate-900 dark:text-white"
+              />
+            </label>
+            <label className="block col-span-2">
+              <span className="text-slate-600 dark:text-slate-400 block mb-1">Max Spread Multiplier (× baseline)</span>
+              <input
+                type="number"
+                min="0.5"
+                max="50"
+                step="any"
+                value={numInputs.maxSpreadMultiplier}
+                onChange={(e) => setNumField('maxSpreadMultiplier', e.target.value)}
+                className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono tabular-nums text-slate-900 dark:text-white"
+              />
+            </label>
+          </div>
+
+          <div className="pt-2 space-y-2 border-t border-slate-100 dark:border-slate-800 text-xs">
+            <label className="flex items-center justify-between cursor-pointer">
+              <span className="text-slate-700 dark:text-slate-300">Auto Break-Even Lock</span>
+              <input
+                type="checkbox"
+                checked={draft.breakEvenEnabled}
+                onChange={(e) => setDraft((p) => ({ ...p, breakEvenEnabled: e.target.checked }))}
+                className="w-4 h-4 accent-sky-600"
+              />
+            </label>
+            <label className="flex items-center justify-between cursor-pointer">
+              <span className="text-slate-700 dark:text-slate-300">Dynamic ATR Trailing Stop</span>
+              <input
+                type="checkbox"
+                checked={draft.trailingStopEnabled}
+                onChange={(e) => setDraft((p) => ({ ...p, trailingStopEnabled: e.target.checked }))}
+                className="w-4 h-4 accent-sky-600"
+              />
+            </label>
+            <label className="flex items-center justify-between cursor-pointer">
+              <span className="text-slate-700 dark:text-slate-300">Auto-Close on Trend Reversal</span>
+              <input
+                type="checkbox"
+                checked={draft.autoCloseOnReversal}
+                onChange={(e) => setDraft((p) => ({ ...p, autoCloseOnReversal: e.target.checked }))}
+                className="w-4 h-4 accent-sky-600"
+              />
+            </label>
+            <label className="flex items-center justify-between cursor-pointer">
+              <span className="text-slate-700 dark:text-slate-300">Allow Dual-Side Hedging (Buy &amp; Sell)</span>
+              <input
+                type="checkbox"
+                checked={draft.allowHedging}
+                onChange={(e) => setDraft((p) => ({ ...p, allowHedging: e.target.checked }))}
+                className="w-4 h-4 accent-sky-600"
+              />
+            </label>
+          </div>
+        </div>
       </div>
 
       {/* Strategy Selection Grid */}
@@ -97,7 +725,7 @@ export function StrategiesRiskView({ snapshot, onSaveSettings }: StrategiesRiskV
               <button
                 key={st.id}
                 onClick={() => setDraft((prev) => ({ ...prev, activeStrategy: st.id }))}
-                className={`text-left rounded-lg border p-4 transition-colors flex flex-col justify-between gap-3 ${
+                className={`text-left rounded-lg border p-4 transition-colors flex flex-col justify-between gap-2.5 ${
                   active
                     ? 'border-sky-500 bg-sky-50/70 dark:bg-sky-950/25 dark:border-sky-500'
                     : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f141f] hover:border-slate-300 dark:hover:border-slate-700'
@@ -106,247 +734,18 @@ export function StrategiesRiskView({ snapshot, onSaveSettings }: StrategiesRiskV
                 <div>
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-sm font-semibold text-slate-900 dark:text-white">{st.name}</span>
-                    {active && (
-                      <span className="text-[11px] font-semibold text-sky-700 dark:text-sky-400">Active</span>
-                    )}
+                    {active && <span className="text-[11px] font-semibold text-sky-700 dark:text-sky-400">Active</span>}
                   </div>
-                  <p className="mt-1.5 text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-                    {st.description}
-                  </p>
+                  <p className="mt-1 text-xs text-slate-600 dark:text-slate-400 leading-relaxed">{st.description}</p>
                 </div>
                 <div className="pt-2 border-t border-slate-200/70 dark:border-slate-800 text-[11px] text-slate-500 dark:text-slate-400 flex flex-wrap gap-x-2">
                   <span>{st.targetRiskReward}</span>
                   <span>·</span>
                   <span>{st.avgHoldTime}</span>
-                  <span>·</span>
-                  <span>{st.idealRegime}</span>
                 </div>
               </button>
             );
           })}
-        </div>
-      </div>
-
-      {/* Risk Controls Form */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f141f] p-5 space-y-4">
-          <h3 className="text-sm font-semibold text-slate-900 dark:text-white">Position Sizing &amp; Profit Protection</h3>
-
-          <div className="flex items-center gap-1 p-0.5 rounded-md bg-slate-100 dark:bg-slate-800 w-fit">
-            <button
-              type="button"
-              onClick={() => setDraft((p) => ({ ...p, sizingMode: 'dynamic_risk' }))}
-              className={`px-3 py-1.5 text-xs font-medium rounded transition-colors ${
-                draft.sizingMode === 'dynamic_risk'
-                  ? 'bg-white dark:bg-slate-950 text-slate-900 dark:text-white shadow-sm'
-                  : 'text-slate-600 dark:text-slate-400'
-              }`}
-            >
-              Dynamic Risk %
-            </button>
-            <button
-              type="button"
-              onClick={() => setDraft((p) => ({ ...p, sizingMode: 'fixed' }))}
-              className={`px-3 py-1.5 text-xs font-medium rounded transition-colors ${
-                draft.sizingMode === 'fixed'
-                  ? 'bg-white dark:bg-slate-950 text-slate-900 dark:text-white shadow-sm'
-                  : 'text-slate-600 dark:text-slate-400'
-              }`}
-            >
-              Fixed Lot Size
-            </button>
-          </div>
-
-          <div className="grid grid-cols-2 gap-3 text-xs">
-            {draft.sizingMode === 'dynamic_risk' ? (
-              <label className="block">
-                <span className="text-slate-600 dark:text-slate-400 block mb-1">Risk per Trade (%)</span>
-                <input
-                  type="number"
-                  min="0.1"
-                  max="5"
-                  step="0.05"
-                  value={draft.riskPerTradePct}
-                  onChange={(e) => setDraft((p) => ({ ...p, riskPerTradePct: Number(e.target.value) }))}
-                  className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono tabular-nums text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-sky-500"
-                />
-              </label>
-            ) : (
-              <label className="block">
-                <span className="text-slate-600 dark:text-slate-400 block mb-1">Fixed Lot Size</span>
-                <input
-                  type="number"
-                  min="0.01"
-                  max="25"
-                  step="0.05"
-                  value={draft.fixedLotSize}
-                  onChange={(e) => setDraft((p) => ({ ...p, fixedLotSize: Number(e.target.value) }))}
-                  className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono tabular-nums text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-sky-500"
-                />
-              </label>
-            )}
-
-            <label className="block">
-              <span className="text-slate-600 dark:text-slate-400 block mb-1">Max Concurrent Trades</span>
-              <input
-                type="number"
-                min="1"
-                max="12"
-                step="1"
-                value={draft.maxConcurrentTrades}
-                onChange={(e) => setDraft((p) => ({ ...p, maxConcurrentTrades: Number(e.target.value) }))}
-                className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono tabular-nums text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-sky-500"
-              />
-            </label>
-
-            <label className="block">
-              <span className="text-slate-600 dark:text-slate-400 block mb-1">Stop Loss (ATR ×)</span>
-              <input
-                type="number"
-                min="0.5"
-                max="5"
-                step="0.1"
-                value={draft.slAtrMultiplier}
-                onChange={(e) => setDraft((p) => ({ ...p, slAtrMultiplier: Number(e.target.value) }))}
-                className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono tabular-nums text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-sky-500"
-              />
-            </label>
-
-            <label className="block">
-              <span className="text-slate-600 dark:text-slate-400 block mb-1">Take Profit (ATR ×)</span>
-              <input
-                type="number"
-                min="0.6"
-                max="8"
-                step="0.1"
-                value={draft.tpAtrMultiplier}
-                onChange={(e) => setDraft((p) => ({ ...p, tpAtrMultiplier: Number(e.target.value) }))}
-                className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono tabular-nums text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-sky-500"
-              />
-            </label>
-          </div>
-
-          <div className="pt-2 space-y-2.5 border-t border-slate-100 dark:border-slate-800 text-xs">
-            <label className="flex items-center justify-between cursor-pointer">
-              <span className="text-slate-700 dark:text-slate-300">Auto Break-Even Lock (+{draft.breakEvenTriggerR}R)</span>
-              <input
-                type="checkbox"
-                checked={draft.breakEvenEnabled}
-                onChange={(e) => setDraft((p) => ({ ...p, breakEvenEnabled: e.target.checked }))}
-                className="w-4 h-4 accent-sky-600"
-              />
-            </label>
-            <label className="flex items-center justify-between cursor-pointer">
-              <span className="text-slate-700 dark:text-slate-300">Dynamic ATR Trailing Stop (+{draft.trailingActivationR}R)</span>
-              <input
-                type="checkbox"
-                checked={draft.trailingStopEnabled}
-                onChange={(e) => setDraft((p) => ({ ...p, trailingStopEnabled: e.target.checked }))}
-                className="w-4 h-4 accent-sky-600"
-              />
-            </label>
-            <label className="flex items-center justify-between cursor-pointer">
-              <span className="text-slate-700 dark:text-slate-300">Auto-Close on Strong Trend Reversal</span>
-              <input
-                type="checkbox"
-                checked={draft.autoCloseOnReversal}
-                onChange={(e) => setDraft((p) => ({ ...p, autoCloseOnReversal: e.target.checked }))}
-                className="w-4 h-4 accent-sky-600"
-              />
-            </label>
-            <label className="flex items-center justify-between cursor-pointer">
-              <span className="text-slate-700 dark:text-slate-300">
-                Allow Dual-Side Hedging (Simultaneous Buy &amp; Sell)
-              </span>
-              <input
-                type="checkbox"
-                checked={draft.allowHedging}
-                onChange={(e) => setDraft((p) => ({ ...p, allowHedging: e.target.checked }))}
-                className="w-4 h-4 accent-sky-600"
-              />
-            </label>
-          </div>
-        </div>
-
-        <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f141f] p-5 space-y-4">
-          <h3 className="text-sm font-semibold text-slate-900 dark:text-white">Circuit Breakers &amp; Entry Filters</h3>
-
-          <div className="grid grid-cols-2 gap-3 text-xs">
-            <label className="block">
-              <span className="text-slate-600 dark:text-slate-400 block mb-1">Max Daily Loss ($)</span>
-              <input
-                type="number"
-                min="50"
-                step="100"
-                value={draft.maxDailyLossUsd}
-                onChange={(e) => setDraft((p) => ({ ...p, maxDailyLossUsd: Number(e.target.value) }))}
-                className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono tabular-nums text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-sky-500"
-              />
-            </label>
-
-            <label className="block">
-              <span className="text-slate-600 dark:text-slate-400 block mb-1">Daily Profit Lock ($)</span>
-              <input
-                type="number"
-                min="100"
-                step="100"
-                value={draft.dailyProfitTargetUsd}
-                onChange={(e) => setDraft((p) => ({ ...p, dailyProfitTargetUsd: Number(e.target.value) }))}
-                className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono tabular-nums text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-sky-500"
-              />
-            </label>
-
-            <label className="block">
-              <span className="text-slate-600 dark:text-slate-400 block mb-1">Min Signal Confidence (%)</span>
-              <input
-                type="number"
-                min="50"
-                max="95"
-                step="1"
-                value={draft.minConfidence}
-                onChange={(e) => setDraft((p) => ({ ...p, minConfidence: Number(e.target.value) }))}
-                className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono tabular-nums text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-sky-500"
-              />
-            </label>
-
-            <label className="block">
-              <span className="text-slate-600 dark:text-slate-400 block mb-1">Symbol Cooldown (sec)</span>
-              <input
-                type="number"
-                min="5"
-                max="300"
-                step="5"
-                value={draft.cooldownSec}
-                onChange={(e) => setDraft((p) => ({ ...p, cooldownSec: Number(e.target.value) }))}
-                className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono tabular-nums text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-sky-500"
-              />
-            </label>
-          </div>
-
-          <div className="pt-2 border-t border-slate-100 dark:border-slate-800">
-            <span className="text-xs text-slate-600 dark:text-slate-400 block mb-2">
-              Auto-Trade Watchlist ({draft.watchedSymbols.length} selected)
-            </span>
-            <div className="flex flex-wrap gap-1.5">
-              {INSTRUMENTS.map((inst) => {
-                const on = draft.watchedSymbols.includes(inst.symbol);
-                return (
-                  <button
-                    key={inst.symbol}
-                    type="button"
-                    onClick={() => toggleWatched(inst.symbol)}
-                    className={`px-2.5 py-1 rounded text-[11px] font-medium border transition-colors ${
-                      on
-                        ? 'border-sky-500 bg-sky-50 text-sky-700 dark:bg-sky-950/40 dark:text-sky-300'
-                        : 'border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
-                    }`}
-                  >
-                    {inst.symbol}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
         </div>
       </div>
 
@@ -356,23 +755,21 @@ export function StrategiesRiskView({ snapshot, onSaveSettings }: StrategiesRiskV
           <div>
             <h3 className="text-sm font-semibold text-slate-900 dark:text-white">Rapid Candle Backtester</h3>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Test any strategy against the live buffered candle history using your current ATR stop/target multipliers.
+              Test any strategy using your own configured risk settings.
             </p>
           </div>
-
           <div className="flex flex-wrap items-center gap-2 text-xs">
             <select
               value={btSymbol}
               onChange={(e) => setBtSymbol(e.target.value)}
               className="rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-slate-800 dark:text-slate-200"
             >
-              {INSTRUMENTS.map((i) => (
+              {availableInstruments.map((i) => (
                 <option key={i.symbol} value={i.symbol}>
                   {i.symbol}
                 </option>
               ))}
             </select>
-
             <select
               value={btTimeframe}
               onChange={(e) => setBtTimeframe(e.target.value as Timeframe)}
@@ -383,7 +780,6 @@ export function StrategiesRiskView({ snapshot, onSaveSettings }: StrategiesRiskV
               <option value="5m">5m</option>
               <option value="15m">15m</option>
             </select>
-
             <select
               value={btStrategy}
               onChange={(e) => setBtStrategy(e.target.value as StrategyId)}
@@ -395,7 +791,6 @@ export function StrategiesRiskView({ snapshot, onSaveSettings }: StrategiesRiskV
                 </option>
               ))}
             </select>
-
             <button
               onClick={runBacktest}
               disabled={btLoading}
@@ -412,13 +807,7 @@ export function StrategiesRiskView({ snapshot, onSaveSettings }: StrategiesRiskV
             <div className="grid grid-cols-2 md:grid-cols-5 gap-3 text-xs font-mono tabular-nums">
               <div>
                 <div className="font-sans text-slate-500 dark:text-slate-400">Net PnL</div>
-                <div
-                  className={`text-base font-semibold ${
-                    btResult.netPnl >= 0
-                      ? 'text-emerald-600 dark:text-emerald-400'
-                      : 'text-rose-600 dark:text-rose-400'
-                  }`}
-                >
+                <div className={`text-base font-semibold ${btResult.netPnl >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
                   {formatUsd(btResult.netPnl, true)}
                 </div>
               </div>
@@ -430,21 +819,15 @@ export function StrategiesRiskView({ snapshot, onSaveSettings }: StrategiesRiskV
               </div>
               <div>
                 <div className="font-sans text-slate-500 dark:text-slate-400">Profit Factor</div>
-                <div className="text-base font-semibold text-slate-900 dark:text-white">
-                  {btResult.profitFactor.toFixed(2)}
-                </div>
+                <div className="text-base font-semibold text-slate-900 dark:text-white">{btResult.profitFactor.toFixed(2)}</div>
               </div>
               <div>
                 <div className="font-sans text-slate-500 dark:text-slate-400">Max Drawdown</div>
-                <div className="text-base font-semibold text-slate-900 dark:text-white">
-                  {formatUsd(btResult.maxDrawdownUsd)}
-                </div>
+                <div className="text-base font-semibold text-slate-900 dark:text-white">{formatUsd(btResult.maxDrawdownUsd)}</div>
               </div>
               <div>
                 <div className="font-sans text-slate-500 dark:text-slate-400">Bars Tested</div>
-                <div className="text-base font-semibold text-slate-900 dark:text-white">
-                  {btResult.barsTested} · {btResult.timeframe}
-                </div>
+                <div className="text-base font-semibold text-slate-900 dark:text-white">{btResult.barsTested} · {btResult.timeframe}</div>
               </div>
             </div>
             <EquityCurveChart points={btResult.equityCurve} height={150} baseline={draft.accountBalance} />

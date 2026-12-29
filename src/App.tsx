@@ -1,15 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
+  Bell,
+  BellOff,
   Cable,
+  CheckCheck,
   History,
   LayoutDashboard,
+  LogOut,
   Menu,
   Moon,
-  Pause,
   Play,
   Radar,
+  ShieldCheck,
   SlidersHorizontal,
+  Square,
   Sun,
   Volume2,
   VolumeX,
@@ -20,9 +25,15 @@ import { ScannerView } from './components/ScannerView';
 import { HistoryView } from './components/HistoryView';
 import { StrategiesRiskView } from './components/StrategiesRiskView';
 import { Mt5BridgeView } from './components/Mt5BridgeView';
+import { AccessControlView } from './components/AccessControlView';
+import { AuthGate } from './components/AuthGate';
+import { PWAInstallButton } from './components/PWAInstallButton';
+import { OfflineIndicator } from './components/OfflineIndicator';
 import { formatUsd, playDeskTone, sendBrowserNotification } from './lib/format';
+import type { AuthSessionPayload, AuthUserSummary } from './types/auth';
 import type {
   AiAnalysisResponse,
+  AssetCategory,
   BotSnapshot,
   BreakoutSignal,
   ClosedTrade,
@@ -34,24 +45,32 @@ import type {
   Timeframe,
 } from './types/trading';
 
-type ViewId = 'dashboard' | 'scanner' | 'history' | 'strategies' | 'mt5';
+type ViewId = 'dashboard' | 'scanner' | 'history' | 'strategies' | 'mt5' | 'access';
 
 interface ToastItem {
   id: string;
   title: string;
   message: string;
   tone: 'emerald' | 'rose' | 'amber' | 'sky';
+  createdAt: number;
 }
 
-const NAV_ITEMS: { id: ViewId; label: string; icon: typeof LayoutDashboard }[] = [
+const NAV_ITEMS: { id: ViewId; label: string; icon: typeof LayoutDashboard; adminOnly?: boolean }[] = [
   { id: 'dashboard', label: 'Trading Desk', icon: LayoutDashboard },
   { id: 'scanner', label: 'Signal Scanner', icon: Radar },
   { id: 'history', label: 'Trade History', icon: History },
   { id: 'strategies', label: 'Strategies & Risk', icon: SlidersHorizontal },
   { id: 'mt5', label: 'MT5 Bridge', icon: Cable },
+  { id: 'access', label: 'Admin Panel', icon: ShieldCheck, adminOnly: true },
 ];
 
 export default function App() {
+  // Session token held strictly in JS/React memory (never localStorage/sessionStorage)
+  const [sessionToken, setSessionToken] = useState<string | null>(null);
+  const [currentUser, setCurrentUser] = useState<AuthUserSummary | null>(null);
+  const tokenRef = useRef<string | null>(null);
+  tokenRef.current = sessionToken;
+
   const [activeView, setActiveView] = useState<ViewId>('dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [darkMode, setDarkMode] = useState<boolean>(() => {
@@ -61,32 +80,148 @@ export default function App() {
 
   const [snapshot, setSnapshot] = useState<BotSnapshot | null>(null);
   const [streamConnected, setStreamConnected] = useState(false);
-  const [selectedSymbol, setSelectedSymbol] = useState('NVDA');
+  const [selectedSymbol, setSelectedSymbol] = useState('EURUSD');
   const [timeframe, setTimeframe] = useState<Timeframe>('1m');
   const [chart, setChart] = useState<SymbolChartPayload | null>(null);
+  const settingsHydratedRef = useRef(false);
 
   const [aiAnalysis, setAiAnalysis] = useState<AiAnalysisResponse | null>(null);
   const [aiLoading, setAiLoading] = useState(false);
   const [aiError, setAiError] = useState<string | null>(null);
 
   const [soundEnabled, setSoundEnabled] = useState(false);
+  const [notificationsEnabled, setNotificationsEnabled] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('vortexdesk_notifs_enabled') !== 'false';
+    } catch {
+      return true;
+    }
+  });
   const [pushEnabled, setPushEnabled] = useState(
     () => typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted'
   );
-  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [activeToast, setActiveToast] = useState<ToastItem | null>(null);
+  const [notifications, setNotifications] = useState<ToastItem[]>([]);
+  const [unreadCount, setUnreadCount] = useState(0);
+  const [notifOpen, setNotifOpen] = useState(false);
 
   const soundRef = useRef(soundEnabled);
   soundRef.current = soundEnabled;
+  const notifsEnabledRef = useRef(notificationsEnabled);
+  notifsEnabledRef.current = notificationsEnabled;
   const pushRef = useRef(pushEnabled);
   pushRef.current = pushEnabled;
+  const notifOpenRef = useRef(notifOpen);
+  notifOpenRef.current = notifOpen;
+  const notifWrapRef = useRef<HTMLDivElement | null>(null);
+  const toastQueueRef = useRef<ToastItem[]>([]);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const activeToastRef = useRef<ToastItem | null>(null);
 
-  const pushToast = useCallback((item: Omit<ToastItem, 'id'>) => {
-    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    setToasts((prev) => [{ ...item, id }, ...prev].slice(0, 4));
-    setTimeout(() => {
-      setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 4500);
+  const showNextToast = useCallback(() => {
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    if (!notifsEnabledRef.current) {
+      toastQueueRef.current = [];
+      activeToastRef.current = null;
+      setActiveToast(null);
+      return;
+    }
+    const next = toastQueueRef.current.shift() ?? null;
+    activeToastRef.current = next;
+    setActiveToast(next);
+    if (next) {
+      toastTimerRef.current = setTimeout(() => {
+        activeToastRef.current = null;
+        setActiveToast(null);
+        toastTimerRef.current = setTimeout(() => {
+          showNextToast();
+        }, 220);
+      }, 4200);
+    }
   }, []);
+
+  const dismissActiveToast = useCallback(() => {
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    activeToastRef.current = null;
+    setActiveToast(null);
+    if (notifsEnabledRef.current && toastQueueRef.current.length > 0) {
+      toastTimerRef.current = setTimeout(() => {
+        showNextToast();
+      }, 180);
+    }
+  }, [showNextToast]);
+
+  const toggleNotifications = useCallback(() => {
+    setNotificationsEnabled((prev) => {
+      const next = !prev;
+      notifsEnabledRef.current = next;
+      try {
+        localStorage.setItem('vortexdesk_notifs_enabled', String(next));
+      } catch {
+        // Ignore storage restrictions
+      }
+      if (!next) {
+        if (toastTimerRef.current) {
+          clearTimeout(toastTimerRef.current);
+          toastTimerRef.current = null;
+        }
+        toastQueueRef.current = [];
+        activeToastRef.current = null;
+        setActiveToast(null);
+        setUnreadCount(0);
+      }
+      return next;
+    });
+  }, []);
+
+  const pushToast = useCallback(
+    (item: Omit<ToastItem, 'id' | 'createdAt'>) => {
+      const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const entry: ToastItem = { ...item, id, createdAt: Date.now() };
+      setNotifications((prev) => [entry, ...prev].slice(0, 20));
+      if (!notifsEnabledRef.current) return;
+      if (!notifOpenRef.current) {
+        setUnreadCount((c) => Math.min(99, c + 1));
+      }
+      if (!activeToastRef.current) {
+        toastQueueRef.current.push(entry);
+        showNextToast();
+      } else if (toastQueueRef.current.length < 6) {
+        toastQueueRef.current.push(entry);
+      }
+    },
+    [showNextToast]
+  );
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!notifOpen) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (notifWrapRef.current && !notifWrapRef.current.contains(e.target as Node)) {
+        setNotifOpen(false);
+      }
+    };
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setNotifOpen(false);
+    };
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('keydown', handleEsc);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('keydown', handleEsc);
+    };
+  }, [notifOpen]);
 
   // Theme sync
   useEffect(() => {
@@ -98,27 +233,94 @@ export default function App() {
     }
   }, [darkMode]);
 
-  // SSE live market & bot stream
+  const clearPrivateUiState = useCallback(() => {
+    setSnapshot(null);
+    setChart(null);
+    setAiAnalysis(null);
+    setAiError(null);
+    setNotifications([]);
+    setUnreadCount(0);
+    toastQueueRef.current = [];
+    activeToastRef.current = null;
+    setActiveToast(null);
+    setNotifOpen(false);
+    setStreamConnected(false);
+    setSelectedSymbol('EURUSD');
+    settingsHydratedRef.current = false;
+  }, []);
+
+  const handleLogout = useCallback(() => {
+    const tok = tokenRef.current;
+    if (tok) {
+      fetch('/api/auth/logout', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${tok}` },
+      }).catch(() => {});
+    }
+    tokenRef.current = null;
+    setSessionToken(null);
+    setCurrentUser(null);
+    clearPrivateUiState();
+    setActiveView('dashboard');
+  }, [clearPrivateUiState]);
+
+  const apiFetch = useCallback(
+    async (input: RequestInfo | URL, init: RequestInit = {}) => {
+      const headers = new Headers(init.headers);
+      if (tokenRef.current) {
+        headers.set('Authorization', `Bearer ${tokenRef.current}`);
+      }
+      const res = await fetch(input, { ...init, headers });
+      if (res.status === 401 && tokenRef.current) {
+        handleLogout();
+      }
+      return res;
+    },
+    [handleLogout]
+  );
+
+  const handleAuthenticated = useCallback(
+    (session: AuthSessionPayload, notice?: string) => {
+      clearPrivateUiState();
+      tokenRef.current = session.sessionToken;
+      setSessionToken(session.sessionToken);
+      setCurrentUser(session.user);
+      const goAdmin = session.redirectTo === 'admin' || session.user.role === 'admin';
+      setActiveView(goAdmin ? 'access' : 'dashboard');
+      if (notice) {
+        pushToast({
+          title: goAdmin ? 'Admin Panel Ready' : 'User Panel Ready',
+          message: notice,
+          tone: 'emerald',
+        });
+      }
+    },
+    [clearPrivateUiState, pushToast]
+  );
+
+  // SSE live market & bot stream (authenticated with active in-memory session token)
   useEffect(() => {
+    if (!sessionToken) return;
     let es: EventSource | null = null;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
     let disposed = false;
 
     const connect = () => {
-      if (disposed) return;
-      es = new EventSource('/api/stream');
+      if (disposed || !tokenRef.current) return;
+      es = new EventSource(`/api/stream?token=${encodeURIComponent(tokenRef.current)}`);
       es.onopen = () => setStreamConnected(true);
       es.onerror = () => {
         setStreamConnected(false);
         es?.close();
         if (!disposed) {
-          retryTimer = setTimeout(connect, 2000);
+          retryTimer = setTimeout(connect, 2500);
         }
       };
 
       es.addEventListener('snapshot', (e) => {
         try {
-          setSnapshot(JSON.parse((e as MessageEvent).data) as BotSnapshot);
+          const parsed = JSON.parse((e as MessageEvent).data) as BotSnapshot;
+          setSnapshot(parsed);
         } catch {
           // Ignore malformed packet
         }
@@ -128,8 +330,8 @@ export default function App() {
         try {
           const sig = JSON.parse((e as MessageEvent).data) as BreakoutSignal;
           if (sig.confidence >= 74) {
-            if (soundRef.current) playDeskTone('signal');
-            if (pushRef.current) {
+            if (soundRef.current && notifsEnabledRef.current) playDeskTone('signal');
+            if (pushRef.current && notifsEnabledRef.current) {
               sendBrowserNotification(
                 `${sig.symbol} ${sig.side} Breakout (${sig.confidence}%)`,
                 sig.reason
@@ -149,7 +351,7 @@ export default function App() {
       es.addEventListener('trade_open', (e) => {
         try {
           const pos = JSON.parse((e as MessageEvent).data) as OpenPosition;
-          if (soundRef.current) playDeskTone('fill');
+          if (soundRef.current && notifsEnabledRef.current) playDeskTone('fill');
           pushToast({
             title: `Opened ${pos.side} ${pos.symbol} (${pos.lotSize.toFixed(2)}L)`,
             message: `${pos.strategyLabel} · Filled in ${pos.executionLatencyMs}ms`,
@@ -164,8 +366,8 @@ export default function App() {
         try {
           const t = JSON.parse((e as MessageEvent).data) as ClosedTrade;
           const win = t.netPnl >= 0;
-          if (soundRef.current) playDeskTone(win ? 'profit' : 'loss');
-          if (pushRef.current && Math.abs(t.netPnl) >= 80) {
+          if (soundRef.current && notifsEnabledRef.current) playDeskTone(win ? 'profit' : 'loss');
+          if (pushRef.current && notifsEnabledRef.current && Math.abs(t.netPnl) >= 80) {
             sendBrowserNotification(
               `Closed ${t.symbol}: ${formatUsd(t.netPnl, true)}`,
               `Exit reason: ${t.closeReason}`
@@ -205,30 +407,32 @@ export default function App() {
       if (retryTimer) clearTimeout(retryTimer);
       es?.close();
     };
-  }, [pushToast]);
+  }, [pushToast, sessionToken, apiFetch]);
 
   // Real-time chart polling synchronized with active symbol & timeframe
   const fetchChart = useCallback(async () => {
+    if (!tokenRef.current) return;
     try {
-      const res = await fetch(`/api/chart/${encodeURIComponent(selectedSymbol)}?timeframe=${timeframe}`);
+      const res = await apiFetch(`/api/chart/${encodeURIComponent(selectedSymbol)}?timeframe=${timeframe}`);
       if (res.ok) {
         setChart((await res.json()) as SymbolChartPayload);
       }
     } catch {
       // Transient failure; retried on next tick
     }
-  }, [selectedSymbol, timeframe]);
+  }, [selectedSymbol, timeframe, apiFetch]);
 
   useEffect(() => {
+    if (!sessionToken) return;
     fetchChart();
     const timer = setInterval(fetchChart, 900);
     return () => clearInterval(timer);
-  }, [fetchChart]);
+  }, [fetchChart, sessionToken]);
 
   // API action handlers
   const handleToggleBot = async () => {
     if (!snapshot) return;
-    const res = await fetch('/api/bot/toggle', {
+    const res = await apiFetch('/api/bot/toggle', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ running: !snapshot.account.botRunning }),
@@ -237,10 +441,10 @@ export default function App() {
       const data = await res.json();
       setSnapshot(data.snapshot);
       pushToast({
-        title: data.account.botRunning ? 'Auto-Scalping Active' : 'Auto-Scalping Paused',
+        title: data.account.botRunning ? 'Auto-Scalping Active' : 'Auto-Scalping Stopped',
         message: data.account.botRunning
           ? 'Monitoring live setups and managing stops automatically.'
-          : 'New automated entries paused; open positions remain monitored.',
+          : 'New automated entries stopped; open positions remain monitored.',
         tone: data.account.botRunning ? 'emerald' : 'amber',
       });
     }
@@ -254,7 +458,7 @@ export default function App() {
     takeProfit?: number;
     strategyLabel?: string;
   }) => {
-    const res = await fetch('/api/orders/manual', {
+    const res = await apiFetch('/api/orders/manual', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(params),
@@ -268,7 +472,7 @@ export default function App() {
   };
 
   const handleClosePosition = async (positionId: string) => {
-    const res = await fetch('/api/orders/close', {
+    const res = await apiFetch('/api/orders/close', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ positionId }),
@@ -280,7 +484,7 @@ export default function App() {
   };
 
   const handleFlattenAll = async () => {
-    const res = await fetch('/api/orders/flatten', { method: 'POST' });
+    const res = await apiFetch('/api/orders/flatten', { method: 'POST' });
     if (res.ok) {
       const data = await res.json();
       setSnapshot(data.snapshot);
@@ -293,7 +497,7 @@ export default function App() {
   };
 
   const handleSaveSettings = async (patch: Partial<RiskSettings>) => {
-    const res = await fetch('/api/settings', {
+    const res = await apiFetch('/api/settings', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(patch),
@@ -302,15 +506,44 @@ export default function App() {
       const data = await res.json();
       setSnapshot(data.snapshot);
       pushToast({
-        title: 'Risk Settings Saved',
-        message: 'Strategy parameters and stops updated live.',
+        title: 'Settings Saved',
+        message: 'Saved privately to your account workspace.',
         tone: 'emerald',
       });
     }
   };
 
+  const handleAddCustomInstrument = async (payload: {
+    symbol: string;
+    name?: string;
+    mt5Symbol?: string;
+    category: AssetCategory;
+  }) => {
+    const res = await apiFetch('/api/instruments/custom', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      pushToast({
+        title: 'Could Not Add Symbol',
+        message: data.error || 'Check symbol format and try again.',
+        tone: 'rose',
+      });
+      return;
+    }
+    setSnapshot(data.snapshot);
+    setSelectedSymbol(data.instrument.symbol);
+    pushToast({
+      title: `Added ${data.instrument.symbol}`,
+      message: 'Enabled for your private automated trading and chart analysis.',
+      tone: 'emerald',
+    });
+  };
+
   const handleResetSession = async () => {
-    const res = await fetch('/api/bot/reset-session', { method: 'POST' });
+    const res = await apiFetch('/api/bot/reset-session', { method: 'POST' });
     if (res.ok) {
       setSnapshot((await res.json()) as BotSnapshot);
       pushToast({ title: 'Session Reset', message: 'Daily ledger and equity curve reset.', tone: 'sky' });
@@ -318,30 +551,32 @@ export default function App() {
   };
 
   const handleChangeMode = async (mode: ExecutionMode) => {
-    const res = await fetch('/api/mt5/mode', {
+    const res = await apiFetch('/api/mt5/mode', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ mode }),
     });
-    if (res.ok) {
-      const data = await res.json();
-      setSnapshot(data.snapshot);
-      pushToast({
-        title: mode === 'mt5_live' ? 'MT5 Live Bridge Selected' : 'Paper Sandbox Selected',
-        message:
-          mode === 'mt5_live'
-            ? 'New orders are queued for your connected MT5 Expert Advisor.'
-            : 'Orders execute instantly in the local sandbox engine.',
-        tone: 'sky',
-      });
+    const data = await res.json();
+    if (!res.ok) {
+      pushToast({ title: 'Admin Required', message: data.error || 'Only admins can switch execution mode.', tone: 'rose' });
+      return;
     }
+    setSnapshot(data.snapshot);
+    pushToast({
+      title: mode === 'mt5_live' ? 'MT5 Live Bridge Selected' : 'Paper Sandbox Selected',
+      message:
+        mode === 'mt5_live'
+          ? 'New orders are queued for your connected MT5 Expert Advisor.'
+          : 'Orders execute instantly in the local sandbox engine.',
+      tone: 'sky',
+    });
   };
 
   const handleRequestAiAnalysis = async () => {
     setAiLoading(true);
     setAiError(null);
     try {
-      const res = await fetch('/api/ai/analyze', {
+      const res = await apiFetch('/api/ai/analyze', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ symbol: selectedSymbol, timeframe }),
@@ -391,7 +626,13 @@ export default function App() {
     setActiveView('dashboard');
   };
 
-  const activeNavLabel = NAV_ITEMS.find((n) => n.id === activeView)?.label ?? 'Trading Desk';
+  const isAdmin = currentUser?.role === 'admin';
+  const visibleNavItems = NAV_ITEMS.filter((n) => !n.adminOnly || isAdmin);
+  const activeNavLabel = visibleNavItems.find((n) => n.id === activeView)?.label ?? 'Trading Desk';
+
+  if (!sessionToken || !currentUser) {
+    return <AuthGate onAuthenticated={handleAuthenticated} />;
+  }
 
   const SidebarContent = (
     <div className="flex flex-col h-full bg-white dark:bg-[#0d121d] border-r border-slate-200 dark:border-slate-800">
@@ -409,7 +650,7 @@ export default function App() {
       </div>
 
       <nav className="flex-1 p-3 space-y-1">
-        {NAV_ITEMS.map((item) => {
+        {visibleNavItems.map((item) => {
           const Icon = item.icon;
           const active = activeView === item.id;
           return (
@@ -432,24 +673,9 @@ export default function App() {
         })}
       </nav>
 
-      {/* Live Stream & Daily Risk Gauge Footer */}
-      {snapshot && (
-        <div className="p-4 border-t border-slate-200 dark:border-slate-800 space-y-3 text-xs">
-          <div>
-            <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 mb-1">
-              <span>Daily Risk Guard</span>
-              <span className="font-mono tabular-nums">{snapshot.account.dailyLossUsedPct}%</span>
-            </div>
-            <div className="h-1.5 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
-              <div
-                className={`h-full transition-transform origin-left ${
-                  snapshot.account.dailyLossUsedPct > 70 ? 'bg-rose-500' : 'bg-sky-500'
-                }`}
-                style={{ width: `${Math.min(100, snapshot.account.dailyLossUsedPct)}%` }}
-              />
-            </div>
-          </div>
-
+      {/* Signed-in User, Role & Daily Risk Gauge Footer */}
+      <div className="p-4 border-t border-slate-200 dark:border-slate-800 space-y-3 text-xs">
+        {snapshot && (
           <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
             <span className="inline-flex items-center gap-1.5">
               <span
@@ -461,8 +687,28 @@ export default function App() {
             </span>
             <span>{snapshot.mt5.mode === 'mt5_live' ? 'MT5 Bridge' : 'Paper Mode'}</span>
           </div>
+        )}
+
+        <div className="pt-2.5 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2">
+          <div className="min-w-0">
+            <div className="text-[11px] font-semibold text-slate-900 dark:text-white truncate">
+              {currentUser.displayName}
+            </div>
+            <div className="text-[10px] capitalize text-slate-500 dark:text-slate-400">
+              {currentUser.role}{currentUser.deviceBound ? ' · 1-Device Lock' : ''}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={handleLogout}
+            className="p-1.5 rounded text-slate-500 hover:text-rose-600 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors shrink-0"
+            title="Sign Out"
+            aria-label="Sign Out"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+          </button>
         </div>
-      )}
+      </div>
     </div>
   );
 
@@ -481,64 +727,233 @@ export default function App() {
 
       {/* Main Content Area */}
       <div className="flex-1 min-w-0 flex flex-col">
-        {/* Clean Slim Top Bar */}
-        <header className="sticky top-0 z-30 h-14 px-4 sm:px-6 bg-white/95 dark:bg-[#0d121d]/95 backdrop-blur border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-3 min-w-0">
-            <button
-              onClick={() => setMobileMenuOpen(true)}
-              className="lg:hidden p-1.5 rounded text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
-              aria-label="Open navigation"
-            >
-              <Menu className="w-5 h-5" />
-            </button>
-            <h1 className="text-sm font-semibold text-slate-900 dark:text-white truncate">
-              {activeNavLabel}
-            </h1>
-          </div>
-
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              onClick={() => setSoundEnabled((v) => !v)}
-              className="p-2 rounded-md border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
-              title={soundEnabled ? 'Mute alert tones' : 'Enable alert tones'}
-              aria-label="Toggle sound alerts"
-            >
-              {soundEnabled ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
-            </button>
-
-            <button
-              onClick={() => setDarkMode((v) => !v)}
-              className="p-2 rounded-md border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
-              title={darkMode ? 'Switch to light mode' : 'Switch to dark mode'}
-              aria-label="Toggle dark mode"
-            >
-              {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-            </button>
-
-            {snapshot && (
+        {/* Clean Slim Top Bar + Top-Bar Notification Strip */}
+        <div className="sticky top-0 z-30">
+          <header className="relative h-14 px-4 sm:px-6 bg-white/95 dark:bg-[#0d121d]/95 backdrop-blur border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-4">
+            <div className="flex items-center gap-3 min-w-0">
               <button
-                onClick={handleToggleBot}
-                className={`inline-flex items-center gap-1.5 rounded-md px-3.5 py-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-                  snapshot.account.botRunning
-                    ? 'bg-amber-600 hover:bg-amber-700 text-white'
-                    : 'bg-emerald-600 hover:bg-emerald-700 text-white'
-                }`}
+                onClick={() => setMobileMenuOpen(true)}
+                className="lg:hidden p-1.5 rounded text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                aria-label="Open navigation"
               >
-                {snapshot.account.botRunning ? (
-                  <>
-                    <Pause className="w-3.5 h-3.5" />
-                    Pause Bot
-                  </>
-                ) : (
-                  <>
-                    <Play className="w-3.5 h-3.5" />
-                    Start Bot
-                  </>
-                )}
+                <Menu className="w-5 h-5" />
               </button>
-            )}
-          </div>
-        </header>
+              <h1 className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+                {activeNavLabel}
+              </h1>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              <PWAInstallButton compact />
+              <div className="relative" ref={notifWrapRef}>
+                <button
+                  onClick={() => {
+                    setNotifOpen((v) => {
+                      const next = !v;
+                      if (next) setUnreadCount(0);
+                      return next;
+                    });
+                  }}
+                  className={`relative p-2 rounded-md border transition-colors ${
+                    notificationsEnabled
+                      ? 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                      : 'border-slate-200 dark:border-slate-800 text-slate-400 dark:text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                  title={notificationsEnabled ? 'Notifications On' : 'Notifications Off'}
+                  aria-label="Toggle notifications menu"
+                  aria-expanded={notifOpen}
+                >
+                  {notificationsEnabled ? <Bell className="w-4 h-4" /> : <BellOff className="w-4 h-4" />}
+                  {notificationsEnabled && unreadCount > 0 && (
+                    <span className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-[#25D366] text-[10px] font-semibold leading-4 text-white text-center font-mono tabular-nums">
+                      {unreadCount > 9 ? '9+' : unreadCount}
+                    </span>
+                  )}
+                </button>
+
+                {notifOpen && (
+                  <div className="absolute right-0 top-full mt-2 w-80 max-w-[calc(100vw-2rem)] rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f141f] shadow-xl overflow-hidden z-50">
+                    <div className="px-3.5 py-2.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-slate-900 dark:text-white">
+                        Alerts &amp; Activity
+                      </span>
+                      <div className="flex items-center gap-2.5">
+                        <button
+                          type="button"
+                          onClick={toggleNotifications}
+                          className={`text-[11px] font-semibold px-2 py-0.5 rounded-full border transition-colors ${
+                            notificationsEnabled
+                              ? 'border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300'
+                              : 'border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                          }`}
+                        >
+                          {notificationsEnabled ? 'Popups On' : 'Popups Off'}
+                        </button>
+                        {notifications.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setNotifications([]);
+                              setUnreadCount(0);
+                            }}
+                            className="text-[11px] font-medium text-sky-600 dark:text-sky-400 hover:underline"
+                          >
+                            Clear
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    {!notificationsEnabled && (
+                      <div className="px-3.5 py-2 bg-slate-50 dark:bg-slate-900/60 border-b border-slate-100 dark:border-slate-800/70 text-[11px] text-slate-500 dark:text-slate-400 flex items-center justify-between gap-2">
+                        <span>Popup notifications are muted.</span>
+                        <button
+                          type="button"
+                          onClick={toggleNotifications}
+                          className="font-semibold text-emerald-600 dark:text-emerald-400 hover:underline"
+                        >
+                          Turn on
+                        </button>
+                      </div>
+                    )}
+                    <div className="max-h-72 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/70">
+                      {notifications.length === 0 ? (
+                        <div className="px-4 py-6 text-center text-xs text-slate-500 dark:text-slate-400">
+                          No notifications yet.
+                        </div>
+                      ) : (
+                        notifications.map((n) => {
+                          const dotCls =
+                            n.tone === 'emerald'
+                              ? 'bg-emerald-500'
+                              : n.tone === 'rose'
+                                ? 'bg-rose-500'
+                                : n.tone === 'amber'
+                                  ? 'bg-amber-500'
+                                  : 'bg-sky-500';
+                          return (
+                            <div key={n.id} className="px-3.5 py-2.5 text-xs">
+                              <div className="flex items-start justify-between gap-2">
+                                <span className="inline-flex items-center gap-1.5 font-semibold text-slate-900 dark:text-white">
+                                  <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${dotCls}`} />
+                                  {n.title}
+                                </span>
+                                <span className="text-[10px] font-mono tabular-nums text-slate-400 shrink-0">
+                                  {new Date(n.createdAt).toLocaleTimeString([], {
+                                    hour: '2-digit',
+                                    minute: '2-digit',
+                                  })}
+                                </span>
+                              </div>
+                              <p className="mt-0.5 pl-3 text-[11px] text-slate-600 dark:text-slate-400 leading-snug">
+                                {n.message}
+                              </p>
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <button
+                onClick={() => setSoundEnabled((v) => !v)}
+                className="p-2 rounded-md border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                title={soundEnabled ? 'Mute alert tones' : 'Enable alert tones'}
+                aria-label="Toggle sound alerts"
+              >
+                {soundEnabled ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
+              </button>
+
+              <button
+                onClick={() => setDarkMode((v) => !v)}
+                className="p-2 rounded-md border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                title={darkMode ? 'Switch to light mode' : 'Switch to dark mode'}
+                aria-label="Toggle dark mode"
+              >
+                {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+              </button>
+
+              {snapshot && (
+                <button
+                  type="button"
+                  onClick={handleToggleBot}
+                  title={snapshot.account.botRunning ? 'Stop Bot' : 'Start Bot'}
+                  aria-label={snapshot.account.botRunning ? 'Stop Bot' : 'Start Bot'}
+                  className={`w-9 h-9 rounded-full inline-flex items-center justify-center transition-all shrink-0 shadow-sm focus:outline-none ${
+                    snapshot.account.botRunning
+                      ? 'bg-rose-600 hover:bg-rose-700 text-white ring-2 ring-rose-500/35'
+                      : 'bg-emerald-600 hover:bg-emerald-700 text-white ring-2 ring-emerald-500/25'
+                  }`}
+                >
+                  {snapshot.account.botRunning ? (
+                    <Square className="w-3.5 h-3.5 fill-current" />
+                  ) : (
+                    <Play className="w-4 h-4 fill-current translate-x-[1px]" />
+                  )}
+                </button>
+              )}
+            </div>
+          </header>
+
+          {/* Single Classic WhatsApp-Style Notification Banner (one at a time) */}
+          {notificationsEnabled && activeToast && !notifOpen && (
+            <div className="pointer-events-none absolute top-full left-0 right-0 z-40 px-4 sm:px-6 pt-2.5 flex justify-center sm:justify-end">
+              {(() => {
+                const t = activeToast;
+                const avatarCls =
+                  t.tone === 'emerald'
+                    ? 'bg-[#25D366] text-white'
+                    : t.tone === 'rose'
+                      ? 'bg-rose-500 text-white'
+                      : t.tone === 'amber'
+                        ? 'bg-amber-500 text-white'
+                        : 'bg-[#25D366] text-white';
+                const showTicks = t.tone === 'emerald' || t.tone === 'sky';
+                return (
+                  <div
+                    key={t.id}
+                    role="status"
+                    className="wa-notif-in pointer-events-auto w-[340px] max-w-full rounded-2xl border border-black/5 dark:border-white/10 bg-[#f0f2f5]/95 dark:bg-[#1f2c33]/95 backdrop-blur-md shadow-[0_12px_32px_rgba(0,0,0,0.22)] px-3.5 py-2.5 flex items-start gap-3"
+                  >
+                    <div className={`w-9 h-9 rounded-full shrink-0 flex items-center justify-center font-bold text-xs tracking-tight shadow-sm ${avatarCls}`}>
+                      VD
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[12px] font-bold text-slate-900 dark:text-slate-100 truncate">
+                          VortexDesk
+                        </span>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <span className="text-[10px] font-medium text-slate-500 dark:text-[#8696a0]">
+                            now
+                          </span>
+                          <button
+                            type="button"
+                            onClick={dismissActiveToast}
+                            className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 transition-colors"
+                            aria-label="Dismiss notification"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                      <p className="text-[12px] font-semibold text-slate-800 dark:text-[#e9edef] leading-snug truncate">
+                        {t.title}
+                      </p>
+                      <p className="mt-0.5 text-[11px] text-slate-600 dark:text-[#aebac1] leading-snug line-clamp-2 flex items-start gap-1">
+                        {showTicks && (
+                          <CheckCheck className="w-3.5 h-3.5 text-[#53bdeb] shrink-0 mt-[1px]" />
+                        )}
+                        <span className="min-w-0">{t.message}</span>
+                      </p>
+                    </div>
+                  </div>
+                );
+              })()}
+            </div>
+          )}
+        </div>
 
         {/* Active View Viewport */}
         <main className="flex-1 p-4 sm:p-6 max-w-[1600px] w-full mx-auto">
@@ -564,6 +979,8 @@ export default function App() {
               onClosePosition={handleClosePosition}
               onFlattenAll={handleFlattenAll}
               onOpenScanner={() => setActiveView('scanner')}
+              onOpenMt5={() => setActiveView('mt5')}
+              onOpenStrategies={() => setActiveView('strategies')}
             />
           ) : activeView === 'scanner' ? (
             <ScannerView
@@ -572,50 +989,30 @@ export default function App() {
               onTogglePush={handleTogglePush}
               onInspectSymbol={handleInspectSymbol}
               onExecuteSignal={handleExecuteManual}
+              apiFetch={apiFetch}
             />
           ) : activeView === 'history' ? (
             <HistoryView snapshot={snapshot} onResetSession={handleResetSession} />
           ) : activeView === 'strategies' ? (
-            <StrategiesRiskView snapshot={snapshot} onSaveSettings={handleSaveSettings} />
+            <StrategiesRiskView
+              snapshot={snapshot}
+              onSaveSettings={handleSaveSettings}
+              onAddCustomInstrument={handleAddCustomInstrument}
+              apiFetch={apiFetch}
+            />
+          ) : activeView === 'access' && isAdmin ? (
+            <AccessControlView apiFetch={apiFetch} currentUserId={currentUser.id} />
           ) : (
-            <Mt5BridgeView snapshot={snapshot} onChangeMode={handleChangeMode} />
+            <Mt5BridgeView
+              snapshot={snapshot}
+              onChangeMode={handleChangeMode}
+              apiFetch={apiFetch}
+              userName={currentUser.displayName}
+            />
           )}
         </main>
       </div>
-
-      {/* Live Toast Notifications Stack */}
-      {toasts.length > 0 && (
-        <div className="fixed bottom-4 right-4 z-50 flex flex-col gap-2 w-80 max-w-[calc(100vw-2rem)] pointer-events-none">
-          {toasts.map((t) => {
-            const borderCls =
-              t.tone === 'emerald'
-                ? 'border-emerald-500/40'
-                : t.tone === 'rose'
-                  ? 'border-rose-500/40'
-                  : t.tone === 'amber'
-                    ? 'border-amber-500/40'
-                    : 'border-sky-500/40';
-            return (
-              <div
-                key={t.id}
-                className={`pointer-events-auto rounded-lg border ${borderCls} bg-white/95 dark:bg-[#111827]/95 backdrop-blur shadow-lg px-3.5 py-2.5 text-xs`}
-              >
-                <div className="flex items-start justify-between gap-2">
-                  <span className="font-semibold text-slate-900 dark:text-white">{t.title}</span>
-                  <button
-                    onClick={() => setToasts((prev) => prev.filter((item) => item.id !== t.id))}
-                    className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
-                    aria-label="Dismiss notification"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-                <p className="mt-0.5 text-[11px] text-slate-600 dark:text-slate-400 leading-snug">{t.message}</p>
-              </div>
-            );
-          })}
-        </div>
-      )}
+      <OfflineIndicator />
     </div>
   );
 }

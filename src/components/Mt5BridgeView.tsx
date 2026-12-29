@@ -1,5 +1,17 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Building2, Check, Code2, Copy, Download, RefreshCw, Search, ShieldCheck } from 'lucide-react';
+import {
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Code2,
+  Copy,
+  Download,
+  KeyRound,
+  RefreshCw,
+  Search,
+  ShieldCheck,
+  X,
+} from 'lucide-react';
 import {
   BROKER_CATEGORIES,
   BROKER_MAP,
@@ -9,28 +21,53 @@ import {
 } from '../lib/brokers';
 import { generateMql5BridgeScript } from '../lib/mt5Template';
 import { formatAgo, formatTime, formatUsd } from '../lib/format';
+import { BrokerLogo } from './BrokerLogo';
 import type { BotSnapshot, ExecutionMode } from '../types/trading';
 
 interface Mt5BridgeViewProps {
   snapshot: BotSnapshot;
   onChangeMode: (mode: ExecutionMode) => Promise<void>;
+  apiFetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+  userName: string;
 }
 
-export function Mt5BridgeView({ snapshot, onChangeMode }: Mt5BridgeViewProps) {
+const BROKERS_PER_PAGE = 9;
+
+export function Mt5BridgeView({ snapshot, onChangeMode, apiFetch, userName }: Mt5BridgeViewProps) {
   const [token, setToken] = useState<string>('');
+  const [tokenMeta, setTokenMeta] = useState<{
+    tokenLength: number;
+    tokenSource: 'env' | 'generated' | 'rotated' | 'custom';
+    tokenAvailable: boolean;
+    rotationGraceUntil: number | null;
+  } | null>(null);
   const [showToken, setShowToken] = useState(false);
+  const [customTokenInput, setCustomTokenInput] = useState('');
+  const [showCustomTokenForm, setShowCustomTokenForm] = useState(false);
+  const [savingCustomToken, setSavingCustomToken] = useState(false);
+  const [tokenNote, setTokenNote] = useState<{ text: string; tone: 'ok' | 'err' } | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [rotating, setRotating] = useState(false);
 
-  // Broker directory state
+  // Compact Broker Picker modal state
+  const [pickerOpen, setPickerOpen] = useState(false);
   const [brokerSearch, setBrokerSearch] = useState('');
   const [brokerCategory, setBrokerCategory] = useState<BrokerCategory>('All');
+  const [brokerPage, setBrokerPage] = useState(0);
   const [customName, setCustomName] = useState('');
   const [customServer, setCustomServer] = useState('');
   const [customSuffix, setCustomSuffix] = useState(snapshot.mt5.symbolSuffix || '');
   const [savingBroker, setSavingBroker] = useState(false);
   const [brokerSavedNote, setBrokerSavedNote] = useState<string | null>(null);
   const [showSource, setShowSource] = useState(false);
+
+  // Private per-user MT5 account login & broker server binding (never stores passwords)
+  const [accountLoginInput, setAccountLoginInput] = useState(snapshot.mt5.expectedAccountLogin || '');
+  const [brokerServerInput, setBrokerServerInput] = useState(
+    snapshot.mt5.expectedBrokerServer || snapshot.mt5.brokerServer || snapshot.mt5.selectedBrokerServer || ''
+  );
+  const [savingAccount, setSavingAccount] = useState(false);
+  const [accountNote, setAccountNote] = useState<{ text: string; tone: 'ok' | 'err' } | null>(null);
 
   const { mt5 } = snapshot;
   const endpointUrl = typeof window !== 'undefined' ? window.location.origin : '';
@@ -46,37 +83,47 @@ export function Mt5BridgeView({ snapshot, onChangeMode }: Mt5BridgeViewProps) {
     [endpointUrl, mt5.selectedBrokerName, mt5.selectedBrokerServer, mt5.symbolSuffix]
   );
 
-  const handleDownloadMq5 = () => {
-    // Client-side Blob download guarantees pure MQL5 source code and avoids iframe/proxy HTML interception
-    const blob = new Blob([mql5Source], { type: 'application/octet-stream' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = 'VortexDesk_Bridge.mq5';
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-    setCopiedKey('dl');
-    setTimeout(() => setCopiedKey(null), 2000);
-  };
-
   useEffect(() => {
-    fetch('/api/mt5/token')
-      .then((r) => r.json())
+    apiFetch('/api/mt5/token')
+      .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
-        if (typeof d.token === 'string') setToken(d.token);
+        if (!d) return;
+        setToken(typeof d.token === 'string' ? d.token : '');
+        if (typeof d.tokenLength === 'number') {
+          setTokenMeta({
+            tokenLength: d.tokenLength,
+            tokenSource: d.tokenSource || 'generated',
+            tokenAvailable: Boolean(d.tokenAvailable ?? d.token),
+            rotationGraceUntil: typeof d.rotationGraceUntil === 'number' ? d.rotationGraceUntil : null,
+          });
+        }
       })
       .catch(() => {});
-  }, []);
+  }, [apiFetch]);
 
   useEffect(() => {
     setCustomSuffix(mt5.symbolSuffix || '');
     if (mt5.selectedBrokerId === 'custom_mt5') {
-      setCustomName(mt5.selectedBrokerName);
+      setCustomName(mt5.selectedBrokerName === 'Not Configured' ? '' : mt5.selectedBrokerName);
       setCustomServer(mt5.selectedBrokerServer);
     }
   }, [mt5.selectedBrokerId, mt5.selectedBrokerName, mt5.selectedBrokerServer, mt5.symbolSuffix]);
+
+  useEffect(() => {
+    setAccountLoginInput(mt5.expectedAccountLogin || '');
+  }, [mt5.expectedAccountLogin]);
+
+  useEffect(() => {
+    if (mt5.expectedBrokerServer) {
+      setBrokerServerInput(mt5.expectedBrokerServer);
+    } else if (mt5.selectedBrokerServer) {
+      setBrokerServerInput((prev) => prev || mt5.selectedBrokerServer);
+    }
+  }, [mt5.expectedBrokerServer, mt5.selectedBrokerServer]);
+
+  useEffect(() => {
+    setBrokerPage(0);
+  }, [brokerSearch, brokerCategory]);
 
   const filteredBrokers = useMemo(() => {
     const q = brokerSearch.trim().toLowerCase();
@@ -95,21 +142,88 @@ export function Mt5BridgeView({ snapshot, onChangeMode }: Mt5BridgeViewProps) {
     });
   }, [brokerSearch, brokerCategory]);
 
+  const totalPages = Math.max(1, Math.ceil(filteredBrokers.length / BROKERS_PER_PAGE));
+  const pagedBrokers = filteredBrokers.slice(
+    brokerPage * BROKERS_PER_PAGE,
+    brokerPage * BROKERS_PER_PAGE + BROKERS_PER_PAGE
+  );
+
   const copyText = (value: string, key: string) => {
     navigator.clipboard?.writeText(value).catch(() => {});
     setCopiedKey(key);
     setTimeout(() => setCopiedKey(null), 1800);
   };
 
+  const handleDownloadMq5 = () => {
+    const blob = new Blob([mql5Source], { type: 'application/octet-stream' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'VortexDesk_Bridge.mq5';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setCopiedKey('dl');
+    setTimeout(() => setCopiedKey(null), 2000);
+  };
+
   const handleRotate = async () => {
     setRotating(true);
+    setTokenNote(null);
     try {
-      const res = await fetch('/api/mt5/rotate-token', { method: 'POST' });
+      const res = await apiFetch('/api/mt5/rotate-token', { method: 'POST' });
       const data = await res.json();
+      if (!res.ok) {
+        setTokenNote({ text: data.error || 'Could not rotate token.', tone: 'err' });
+        return;
+      }
       if (typeof data.token === 'string') setToken(data.token);
+      setTokenMeta({
+        tokenLength: typeof data.tokenLength === 'number' ? data.tokenLength : data.token?.length ?? 40,
+        tokenSource: data.tokenSource || 'rotated',
+        tokenAvailable: true,
+        rotationGraceUntil: typeof data.rotationGraceUntil === 'number' ? data.rotationGraceUntil : null,
+      });
       setShowToken(true);
+      setTokenNote({ text: 'Generated a new private token. Copy it into your EA InpBridgeToken.', tone: 'ok' });
     } finally {
       setRotating(false);
+    }
+  };
+
+  const handleSaveCustomToken = async () => {
+    const val = customTokenInput.trim();
+    if (val.length < 12) {
+      setTokenNote({ text: 'Token must be at least 12 characters.', tone: 'err' });
+      return;
+    }
+    setSavingCustomToken(true);
+    setTokenNote(null);
+    try {
+      const res = await apiFetch('/api/mt5/custom-token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: val }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setTokenNote({ text: data.error || 'Could not save custom token.', tone: 'err' });
+        return;
+      }
+      setToken(data.token || val);
+      setTokenMeta({
+        tokenLength: data.tokenLength || val.length,
+        tokenSource: 'custom',
+        tokenAvailable: true,
+        rotationGraceUntil: typeof data.rotationGraceUntil === 'number' ? data.rotationGraceUntil : null,
+      });
+      setCustomTokenInput('');
+      setShowCustomTokenForm(false);
+      setShowToken(false);
+      setTokenNote({ text: 'Your personal X-MT5-Token is saved and hashed privately.', tone: 'ok' });
+    } finally {
+      setSavingCustomToken(false);
     }
   };
 
@@ -117,18 +231,20 @@ export function Mt5BridgeView({ snapshot, onChangeMode }: Mt5BridgeViewProps) {
     setSavingBroker(true);
     setBrokerSavedNote(null);
     try {
-      const res = await fetch('/api/mt5/broker', {
+      const res = await apiFetch('/api/mt5/broker', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           brokerId: broker.id,
           customName: broker.id === 'custom_mt5' ? customName || 'Custom MT5 Broker' : undefined,
-          customServer: broker.id === 'custom_mt5' ? customServer || broker.sampleServer : broker.sampleServer,
+          customServer: broker.id === 'custom_mt5' ? customServer || '' : broker.sampleServer,
           symbolSuffix: broker.id === 'custom_mt5' ? customSuffix : broker.symbolSuffix,
         }),
       });
       if (res.ok) {
-        setBrokerSavedNote(`Selected ${broker.name} (${broker.sampleServer})`);
+        setBrokerServerInput(broker.id === 'custom_mt5' ? customServer : broker.sampleServer);
+        setBrokerSavedNote(`Selected ${broker.name}${broker.id === 'custom_mt5' ? '' : ` (${broker.sampleServer})`}`);
+        setPickerOpen(false);
         setTimeout(() => setBrokerSavedNote(null), 2600);
       }
     } finally {
@@ -140,18 +256,18 @@ export function Mt5BridgeView({ snapshot, onChangeMode }: Mt5BridgeViewProps) {
     setSavingBroker(true);
     setBrokerSavedNote(null);
     try {
-      const res = await fetch('/api/mt5/broker', {
+      const res = await apiFetch('/api/mt5/broker', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          brokerId: mt5.selectedBrokerId,
-          customName: mt5.selectedBrokerId === 'custom_mt5' ? customName : undefined,
-          customServer: customServer || mt5.selectedBrokerServer,
+          brokerId: mt5.selectedBrokerId || 'custom_mt5',
+          customName: (mt5.selectedBrokerId || 'custom_mt5') === 'custom_mt5' ? customName || undefined : undefined,
+          customServer: brokerServerInput.trim() || customServer || mt5.selectedBrokerServer,
           symbolSuffix: customSuffix,
         }),
       });
       if (res.ok) {
-        setBrokerSavedNote('Broker server & symbol suffix saved to EA template.');
+        setBrokerSavedNote('Broker server & suffix saved.');
         setTimeout(() => setBrokerSavedNote(null), 2600);
       }
     } finally {
@@ -159,14 +275,52 @@ export function Mt5BridgeView({ snapshot, onChangeMode }: Mt5BridgeViewProps) {
     }
   };
 
+  const handleSaveAccountAccess = async (clear = false) => {
+    setSavingAccount(true);
+    setAccountNote(null);
+    try {
+      const res = await apiFetch('/api/mt5/account', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(
+          clear
+            ? { login: '', server: '' }
+            : { login: accountLoginInput.trim(), server: brokerServerInput.trim() }
+        ),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setAccountNote({ text: data.error || 'Could not update account link.', tone: 'err' });
+        return;
+      }
+      if (clear) {
+        setAccountLoginInput('');
+        setBrokerServerInput('');
+        setAccountNote({ text: 'Private account link cleared. Enter new details anytime.', tone: 'ok' });
+      } else {
+        setAccountNote({
+          text: `Saved your private MT5 link (${data.mt5.expectedAccountLogin || 'Any login'} / ${data.mt5.expectedBrokerServer || 'Any server'}). Waiting for your EA heartbeat.`,
+          tone: 'ok',
+        });
+      }
+      setTimeout(() => setAccountNote(null), 4500);
+    } catch {
+      setAccountNote({ text: 'Network error while saving MT5 account details.', tone: 'err' });
+    } finally {
+      setSavingAccount(false);
+    }
+  };
+
   return (
-    <div className="space-y-6">
-      {/* Header */}
+    <div className="space-y-5">
+      {/* Header & Mode Switch (available to every user in their private workspace) */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-lg font-semibold text-slate-900 dark:text-white">MetaTrader 5 (MT5) Bridge &amp; Brokers</h2>
+          <h2 className="text-lg font-semibold text-slate-900 dark:text-white">
+            MetaTrader 5 (MT5) Bridge
+          </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Select from {MT5_BROKERS.length - 1}+ global MT5 brokers or enter any custom MT5 trade server to route live orders.
+            Private to <strong className="font-semibold text-slate-700 dark:text-slate-200">{userName}</strong> — enter your own broker, account login, and bridge token. Other users cannot see your details.
           </p>
         </div>
 
@@ -185,209 +339,209 @@ export function Mt5BridgeView({ snapshot, onChangeMode }: Mt5BridgeViewProps) {
             onClick={() => onChangeMode('mt5_live')}
             className={`px-3 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap ${
               mt5.mode === 'mt5_live'
-                ? 'bg-white dark:bg-slate-950 text-slate-900 dark:text-white shadow-sm'
+                ? 'bg-emerald-600 text-white shadow-sm'
                 : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
             }`}
           >
-            MT5 Live Bridge
+            MT5 Live Only
           </button>
         </div>
       </div>
 
-      {/* Live Status Strip */}
-      <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
-        <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f141f] p-4">
-          <div className="text-xs text-slate-500 dark:text-slate-400">Bridge Connection</div>
-          <div
-            className={`mt-1.5 text-base font-semibold ${
-              mt5.connected ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'
-            }`}
-          >
-            {mt5.connected ? 'Connected' : 'Awaiting EA Heartbeat'}
-          </div>
-          <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
-            {mt5.lastHeartbeatAt ? `Last seen ${formatAgo(mt5.lastHeartbeatAt)}` : 'Run EA in MT5 to link'}
-          </div>
-        </div>
-
-        <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f141f] p-4">
-          <div className="text-xs text-slate-500 dark:text-slate-400">Selected Broker</div>
-          <div className="mt-1.5 text-base font-semibold text-slate-900 dark:text-white truncate">
-            {mt5.selectedBrokerName}
-          </div>
-          <div className="mt-1 text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate">
-            {mt5.selectedBrokerServer}
-            {mt5.symbolSuffix ? ` · suffix "${mt5.symbolSuffix}"` : ''}
-          </div>
-        </div>
-
-        <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f141f] p-4">
-          <div className="text-xs text-slate-500 dark:text-slate-400">MT5 Equity &amp; Login</div>
-          <div className="mt-1.5 text-base font-semibold font-mono tabular-nums text-slate-900 dark:text-white">
-            {mt5.accountEquity !== null ? formatUsd(mt5.accountEquity) : mt5.accountLogin ?? 'Not Linked'}
-          </div>
-          <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
-            {mt5.accountLeverage ? `Leverage ${mt5.accountLeverage}` : selectedProfile?.spreadProfile ?? 'Synced on heartbeat'}
-          </div>
-        </div>
-
-        <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f141f] p-4">
-          <div className="text-xs text-slate-500 dark:text-slate-400">Order Queue &amp; Ping</div>
-          <div className="mt-1.5 text-base font-semibold font-mono tabular-nums text-slate-900 dark:text-white">
-            {mt5.pendingCommands} queued · {mt5.pingMs !== null ? `${mt5.pingMs} ms` : '—'}
-          </div>
-          <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
-            Mode: {mt5.mode === 'mt5_live' ? 'Live Execution Queue' : 'Paper Simulation'}
-          </div>
-        </div>
-      </div>
-
-      {/* Global MT5 Broker Directory */}
-      <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f141f] p-5 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h3 className="text-sm font-semibold text-slate-900 dark:text-white flex items-center gap-2">
-              <Building2 className="w-4 h-4 text-sky-600 dark:text-sky-400" />
-              Global MT5 Broker Directory
-            </h3>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Choose your broker to auto-configure sample MT5 server and symbol suffix (e.g. <span className="font-mono">EURUSDm</span>, <span className="font-mono">EURUSD.r</span>) in your downloadable EA script.
-            </p>
+      {/* Compact Active Broker & Status Strip */}
+      <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f141f] p-4">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-3 min-w-0">
+            <BrokerLogo brokerId={mt5.selectedBrokerId} name={mt5.selectedBrokerName} size="lg" />
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="text-sm font-semibold text-slate-900 dark:text-white">
+                  {mt5.selectedBrokerName === 'Not Configured' ? 'No Broker Selected Yet' : mt5.selectedBrokerName}
+                </span>
+                <span
+                  className={`inline-flex items-center gap-1.5 text-[11px] font-medium ${
+                    mt5.connected
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-amber-600 dark:text-amber-400'
+                  }`}
+                >
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      mt5.connected ? 'bg-emerald-500' : 'bg-amber-500'
+                    }`}
+                  />
+                  {mt5.connected ? 'EA Connected' : 'Awaiting Heartbeat'}
+                </span>
+              </div>
+              <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate">
+                {mt5.selectedBrokerServer || 'Choose a broker or enter your server below'}
+                {mt5.symbolSuffix ? ` · suffix "${mt5.symbolSuffix}"` : ''}
+                {mt5.accountEquity !== null ? ` · Equity ${formatUsd(mt5.accountEquity)}` : ''}
+                {mt5.pingMs !== null ? ` · ${mt5.pingMs}ms` : ''}
+              </div>
+            </div>
           </div>
 
-          <div className="relative">
-            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
-            <input
-              type="text"
-              placeholder="Search broker, server, region..."
-              value={brokerSearch}
-              onChange={(e) => setBrokerSearch(e.target.value)}
-              className="w-64 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 pl-8 pr-3 py-1.5 text-xs text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-500"
-            />
-          </div>
-        </div>
-
-        {/* Category Filter Tabs */}
-        <div className="flex items-center gap-1 p-0.5 rounded-md bg-slate-100 dark:bg-slate-800/80 overflow-x-auto">
-          {BROKER_CATEGORIES.map((cat) => (
+          <div className="flex items-center gap-2 shrink-0">
             <button
-              key={cat}
-              onClick={() => setBrokerCategory(cat)}
-              className={`px-3 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
-                brokerCategory === cat
-                  ? 'bg-white dark:bg-slate-950 text-slate-900 dark:text-white shadow-sm'
-                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-              }`}
+              type="button"
+              onClick={() => setPickerOpen(true)}
+              className="rounded-md bg-slate-900 dark:bg-sky-600 hover:bg-slate-800 dark:hover:bg-sky-500 text-white px-3.5 py-2 text-xs font-semibold transition-colors whitespace-nowrap"
             >
-              {cat}
+              Choose Broker ({MT5_BROKERS.length - 1}+)
             </button>
-          ))}
+          </div>
         </div>
 
         {brokerSavedNote && (
-          <div className="rounded border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/30 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300">
+          <div className="mt-3 rounded border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/30 px-3 py-1.5 text-xs text-emerald-700 dark:text-emerald-300">
             {brokerSavedNote}
           </div>
         )}
-
-        {/* Scrollable Grid of Brokers */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-2.5 max-h-[340px] overflow-y-auto pr-1">
-          {filteredBrokers.map((broker) => {
-            const active = mt5.selectedBrokerId === broker.id;
-            return (
-              <button
-                key={broker.id}
-                onClick={() => handleSelectBroker(broker)}
-                disabled={savingBroker}
-                className={`text-left rounded-md border p-3 transition-colors flex flex-col justify-between gap-2 ${
-                  active
-                    ? 'border-sky-500 bg-sky-50/70 dark:bg-sky-950/30 dark:border-sky-500'
-                    : 'border-slate-200 dark:border-slate-800 bg-slate-50/40 dark:bg-slate-900/40 hover:border-slate-300 dark:hover:border-slate-700'
-                }`}
-              >
-                <div>
-                  <div className="flex items-center justify-between gap-1">
-                    <span className="text-xs font-semibold text-slate-900 dark:text-white truncate">
-                      {broker.name}
-                    </span>
-                    {active && <Check className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400 shrink-0" />}
-                  </div>
-                  <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">
-                    {broker.spreadProfile} · {broker.region}
-                  </div>
-                  <div className="text-[10px] font-mono text-slate-400 dark:text-slate-500 mt-1 truncate">
-                    {broker.sampleServer}
-                    {broker.symbolSuffix ? ` (${broker.symbolSuffix})` : ''}
-                  </div>
-                </div>
-                <div className="text-[10px] text-slate-500 dark:text-slate-400 pt-1.5 border-t border-slate-200/60 dark:border-slate-800 truncate">
-                  {broker.assetCoverage}
-                </div>
-              </button>
-            );
-          })}
-        </div>
-
-        {/* Custom Server & Symbol Suffix Override Bar */}
-        <div className="pt-3 border-t border-slate-100 dark:border-slate-800 grid grid-cols-1 md:grid-cols-4 gap-2.5 items-end text-xs">
-          {mt5.selectedBrokerId === 'custom_mt5' ? (
-            <label className="block">
-              <span className="text-slate-500 dark:text-slate-400 block mb-1">Custom Broker Name</span>
-              <input
-                type="text"
-                placeholder="e.g. My Local Broker"
-                value={customName}
-                onChange={(e) => setCustomName(e.target.value)}
-                className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-sky-500"
-              />
-            </label>
-          ) : (
-            <div className="text-xs text-slate-600 dark:text-slate-400 py-1.5">
-              Active preset: <strong className="text-slate-900 dark:text-white">{mt5.selectedBrokerName}</strong>
-              {selectedProfile?.hedgingSupported ? ' · Hedging Ready' : ''}
-            </div>
-          )}
-
-          <label className="block">
-            <span className="text-slate-500 dark:text-slate-400 block mb-1">MT5 Trade Server (Optional Override)</span>
-            <input
-              type="text"
-              placeholder={mt5.selectedBrokerServer}
-              value={customServer}
-              onChange={(e) => setCustomServer(e.target.value)}
-              className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 font-mono text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-sky-500"
-            />
-          </label>
-
-          <label className="block">
-            <span className="text-slate-500 dark:text-slate-400 block mb-1">Symbol Suffix (e.g. m, .r, +, .i)</span>
-            <input
-              type="text"
-              placeholder="None"
-              value={customSuffix}
-              onChange={(e) => setCustomSuffix(e.target.value)}
-              className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 font-mono text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-sky-500"
-            />
-          </label>
-
-          <button
-            onClick={handleSaveBrokerOverrides}
-            disabled={savingBroker}
-            className="rounded-md bg-slate-900 dark:bg-sky-600 hover:bg-slate-800 dark:hover:bg-sky-500 disabled:opacity-60 text-white px-4 py-1.5 text-xs font-medium transition-colors whitespace-nowrap"
-          >
-            {savingBroker ? 'Saving...' : 'Save Broker Preset'}
-          </button>
-        </div>
       </div>
 
-      {/* Credentials & Setup Guide */}
+      {/* Private MT5 Account Access (editable by every signed-in user) */}
+      <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f141f] p-5 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-white flex items-center gap-2">
+              <KeyRound className="w-4 h-4 text-sky-600 dark:text-sky-400" />
+              Your MT5 Account Access (Login &amp; Broker Server)
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              Enter your own MT5 login ID and broker server to link this private workspace to your terminal. No password is ever requested, embedded, or stored.
+            </p>
+          </div>
+          <span
+            className={`text-xs font-semibold whitespace-nowrap ${
+              mt5.accountMatched === true
+                ? 'text-emerald-600 dark:text-emerald-400'
+                : mt5.accountMatched === false
+                  ? 'text-rose-600 dark:text-rose-400'
+                  : 'text-slate-500 dark:text-slate-400'
+            }`}
+          >
+            {mt5.accountMatched === true
+              ? 'Account Verified'
+              : mt5.accountMatched === false
+                ? 'Account Mismatch'
+                : mt5.expectedAccountLogin || mt5.expectedBrokerServer
+                  ? 'Saved · Waiting for EA'
+                  : 'Not Linked'}
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end text-xs">
+          <label className="md:col-span-4 block">
+            <span className="text-slate-500 dark:text-slate-400 block mb-1">MT5 Account Login ID</span>
+            <input
+              type="text"
+              inputMode="numeric"
+              placeholder="Enter your MT5 login ID"
+              value={accountLoginInput}
+              onChange={(e) => setAccountLoginInput(e.target.value)}
+              className="w-full rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-sky-500"
+            />
+          </label>
+
+          <label className="md:col-span-4 block">
+            <span className="text-slate-500 dark:text-slate-400 block mb-1">Broker Server</span>
+            <input
+              type="text"
+              placeholder="Enter your broker server"
+              value={brokerServerInput}
+              onChange={(e) => setBrokerServerInput(e.target.value)}
+              className="w-full rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-sky-500"
+            />
+          </label>
+
+          <label className="md:col-span-2 block">
+            <span className="text-slate-500 dark:text-slate-400 block mb-1">Symbol Suffix</span>
+            <input
+              type="text"
+              placeholder="Optional"
+              value={customSuffix}
+              onChange={(e) => setCustomSuffix(e.target.value)}
+              className="w-full rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-sky-500"
+            />
+          </label>
+
+          <div className="md:col-span-2 flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={async () => {
+                await handleSaveBrokerOverrides();
+                await handleSaveAccountAccess(false);
+              }}
+              disabled={savingAccount || (!accountLoginInput.trim() && !brokerServerInput.trim())}
+              className="flex-1 rounded-md bg-slate-900 dark:bg-sky-600 hover:bg-slate-800 dark:hover:bg-sky-500 disabled:opacity-50 text-white px-3 py-2 text-xs font-semibold transition-colors whitespace-nowrap"
+            >
+              {savingAccount ? 'Saving...' : 'Save Link'}
+            </button>
+            {(mt5.expectedAccountLogin || mt5.expectedBrokerServer) && (
+              <button
+                type="button"
+                onClick={() => handleSaveAccountAccess(true)}
+                disabled={savingAccount}
+                className="rounded-md border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 px-2.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-300"
+              >
+                Clear
+              </button>
+            )}
+          </div>
+        </div>
+
+        {mt5.connected && mt5.accountLogin && (
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800 text-[11px] text-slate-500 dark:text-slate-400">
+            <span>
+              Connected EA:{' '}
+              <strong className="font-mono text-slate-800 dark:text-slate-200">{mt5.accountLogin}</strong> on{' '}
+              <strong className="font-mono text-slate-800 dark:text-slate-200">{mt5.brokerServer || 'Unknown'}</strong>
+            </span>
+            {mt5.accountLogin !== accountLoginInput && (
+              <button
+                type="button"
+                onClick={() => {
+                  setAccountLoginInput(mt5.accountLogin || '');
+                  if (mt5.brokerServer) setBrokerServerInput(mt5.brokerServer);
+                }}
+                className="font-medium text-sky-600 dark:text-sky-400 hover:underline"
+              >
+                Use connected account
+              </button>
+            )}
+          </div>
+        )}
+
+        {mt5.accountMismatchMessage && (
+          <div className="rounded border border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/30 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
+            {mt5.accountMismatchMessage}
+          </div>
+        )}
+
+        {accountNote && (
+          <div
+            className={`rounded border px-3 py-2 text-xs ${
+              accountNote.tone === 'ok'
+                ? 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300'
+                : 'border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/30 text-rose-700 dark:text-rose-300'
+            }`}
+          >
+            {accountNote.text}
+          </div>
+        )}
+      </div>
+
+      {/* Personal Bridge Credentials & EA Download */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
         <div className="lg:col-span-7 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f141f] p-5 space-y-4">
           <div className="flex items-start justify-between gap-3">
             <div>
-              <h3 className="text-sm font-semibold text-slate-900 dark:text-white">Bridge Credentials</h3>
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+                Your Private Bridge Credentials
+              </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                No brokerage password is ever stored here. Your MT5 terminal polls outbound using this scoped token.
+                Unique to your login. Your MT5 EA authenticates exclusively with your personal <span className="font-mono">X-MT5-Token</span>.
               </p>
             </div>
             <ShieldCheck className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0" />
@@ -395,7 +549,9 @@ export function Mt5BridgeView({ snapshot, onChangeMode }: Mt5BridgeViewProps) {
 
           <div className="space-y-3 text-xs">
             <div>
-              <label className="text-slate-500 dark:text-slate-400 block mb-1">Server URL (add to MT5 Allowed WebRequest URLs)</label>
+              <label className="text-slate-500 dark:text-slate-400 block mb-1">
+                Server URL (add to MT5 Allowed WebRequest URLs)
+              </label>
               <div className="flex items-center gap-2">
                 <input
                   readOnly
@@ -413,29 +569,116 @@ export function Mt5BridgeView({ snapshot, onChangeMode }: Mt5BridgeViewProps) {
             </div>
 
             <div>
-              <label className="text-slate-500 dark:text-slate-400 block mb-1">X-MT5-Token (paste into EA InpBridgeToken)</label>
-              <div className="flex items-center gap-2">
-                <input
-                  readOnly
-                  type={showToken ? 'text' : 'password'}
-                  value={token || mt5.tokenHint}
-                  className="flex-1 rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-3 py-2 font-mono text-slate-800 dark:text-slate-200"
-                />
+              <div className="flex items-center justify-between mb-1">
+                <label className="text-slate-500 dark:text-slate-400">
+                  Your Personal X-MT5-Token (paste into EA InpBridgeToken)
+                </label>
                 <button
-                  onClick={() => setShowToken((v) => !v)}
-                  className="rounded border border-slate-200 dark:border-slate-700 px-3 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+                  type="button"
+                  onClick={() => {
+                    setShowCustomTokenForm((v) => !v);
+                    setTokenNote(null);
+                  }}
+                  className="text-[11px] font-medium text-sky-600 dark:text-sky-400 hover:underline"
                 >
-                  {showToken ? 'Hide' : 'Reveal'}
-                </button>
-                <button
-                  onClick={() => copyText(token, 'tok')}
-                  disabled={!token}
-                  className="inline-flex items-center gap-1 rounded border border-slate-200 dark:border-slate-700 px-3 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap disabled:opacity-50"
-                >
-                  {copiedKey === 'tok' ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
-                  {copiedKey === 'tok' ? 'Copied' : 'Copy'}
+                  {showCustomTokenForm ? 'Cancel' : 'Enter Custom Token'}
                 </button>
               </div>
+
+              {showCustomTokenForm ? (
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    placeholder="Paste your own token (min 12 chars)"
+                    value={customTokenInput}
+                    onChange={(e) => setCustomTokenInput(e.target.value)}
+                    className="flex-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-sky-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleSaveCustomToken}
+                    disabled={savingCustomToken || customTokenInput.trim().length < 12}
+                    className="rounded bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white px-3 py-2 font-semibold whitespace-nowrap"
+                  >
+                    {savingCustomToken ? 'Saving...' : 'Save Token'}
+                  </button>
+                </div>
+              ) : (
+                <div className="flex items-center gap-2">
+                  <input
+                    readOnly
+                    type={showToken && token ? 'text' : 'password'}
+                    value={token || mt5.tokenHint}
+                    className="flex-1 rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-3 py-2 font-mono text-slate-800 dark:text-slate-200"
+                  />
+                  {token && (
+                    <>
+                      <button
+                        onClick={() => setShowToken((v) => !v)}
+                        className="rounded border border-slate-200 dark:border-slate-700 px-3 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+                      >
+                        {showToken ? 'Hide' : 'Reveal'}
+                      </button>
+                      <button
+                        onClick={() => copyText(token, 'tok')}
+                        className="inline-flex items-center gap-1 rounded border border-slate-200 dark:border-slate-700 px-3 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+                      >
+                        {copiedKey === 'tok' ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
+                        {copiedKey === 'tok' ? 'Copied' : 'Copy'}
+                      </button>
+                    </>
+                  )}
+                </div>
+              )}
+
+              {(() => {
+                const activeLen = tokenMeta?.tokenLength ?? mt5.tokenLength;
+                const activeSource = tokenMeta?.tokenSource ?? mt5.tokenSource;
+                const graceUntil = tokenMeta?.rotationGraceUntil ?? mt5.rotationGraceUntil;
+                const graceRemainingMin =
+                  graceUntil && graceUntil > Date.now()
+                    ? Math.max(1, Math.ceil((graceUntil - Date.now()) / 60000))
+                    : 0;
+                const sourceLabel =
+                  activeSource === 'custom'
+                    ? 'custom user token'
+                    : activeSource === 'rotated'
+                      ? 'rotated token'
+                      : 'auto-generated';
+                return (
+                  <div className="mt-2 space-y-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                      <span className="font-mono text-slate-700 dark:text-slate-300">{activeLen} chars</span>
+                      <span>·</span>
+                      <span>Source: <strong className="font-medium text-slate-700 dark:text-slate-300">{sourceLabel}</strong></span>
+                      <span>·</span>
+                      <span>Stored hashed (never plaintext)</span>
+                    </div>
+                    {!token && tokenMeta && !tokenMeta.tokenAvailable && (
+                      <div className="rounded border border-sky-200 dark:border-sky-900/60 bg-sky-50 dark:bg-sky-950/30 px-2.5 py-1.5 text-sky-800 dark:text-sky-300">
+                        Your saved token stays active for your EA. Because tokens are never stored in plaintext, click <strong>Rotate Token</strong> to reveal a new one (your old token stays accepted for 10 min) or use <strong>Enter Custom Token</strong>.
+                      </div>
+                    )}
+                    {graceRemainingMin > 0 && (
+                      <div className="rounded border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/30 px-2.5 py-1.5 text-emerald-700 dark:text-emerald-300">
+                        Grace window active: your previous token remains valid for ~{graceRemainingMin} min while you update MT5 charts.
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+
+              {tokenNote && (
+                <div
+                  className={`mt-2 rounded border px-2.5 py-1.5 text-[11px] ${
+                    tokenNote.tone === 'ok'
+                      ? 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300'
+                      : 'border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/30 text-rose-700 dark:text-rose-300'
+                  }`}
+                >
+                  {tokenNote.text}
+                </div>
+              )}
             </div>
           </div>
 
@@ -446,7 +689,7 @@ export function Mt5BridgeView({ snapshot, onChangeMode }: Mt5BridgeViewProps) {
               className="inline-flex items-center gap-1.5 rounded-md bg-slate-900 dark:bg-sky-600 hover:bg-slate-800 dark:hover:bg-sky-500 text-white px-4 py-2 text-xs font-semibold transition-colors whitespace-nowrap"
             >
               {copiedKey === 'dl' ? <Check className="w-3.5 h-3.5" /> : <Download className="w-3.5 h-3.5" />}
-              {copiedKey === 'dl' ? 'Downloaded .mq5' : `Download VortexDesk_Bridge.mq5`}
+              {copiedKey === 'dl' ? 'Downloaded .mq5' : 'Download VortexDesk_Bridge.mq5'}
             </button>
             <button
               type="button"
@@ -476,98 +719,58 @@ export function Mt5BridgeView({ snapshot, onChangeMode }: Mt5BridgeViewProps) {
           </div>
 
           {showSource && (
-            <div className="rounded-md border border-slate-200 dark:border-slate-700 bg-slate-950 text-slate-100 p-3 overflow-x-auto max-h-72 overflow-y-auto">
+            <div className="rounded-md border border-slate-200 dark:border-slate-700 bg-slate-950 text-slate-100 p-3 overflow-x-auto max-h-64 overflow-y-auto">
               <pre className="text-[11px] font-mono leading-relaxed whitespace-pre">{mql5Source}</pre>
             </div>
           )}
         </div>
 
         <div className="lg:col-span-5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f141f] p-5 space-y-3">
-          <h3 className="text-sm font-semibold text-slate-900 dark:text-white">3-Step Connection Guide</h3>
-          <ol className="space-y-3 text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+          <h3 className="text-sm font-semibold text-slate-900 dark:text-white">Quick Connection Checklist</h3>
+          <ol className="space-y-2.5 text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
             <li>
-              <strong className="font-semibold text-slate-900 dark:text-white block">1. Download or Paste Pure MQL5 Source</strong>
-              Click <strong>Download VortexDesk_Bridge.mq5</strong> (or click <strong>Copy MQL5 Code</strong> and paste into MetaEditor via <em>File → New → Expert Advisor</em>). Save inside <span className="font-mono">MQL5/Experts/</span> and press <strong>F7</strong> to compile.
+              <strong className="font-semibold text-slate-900 dark:text-white">1. Compile EA v2.40:</strong> Save{' '}
+              <span className="font-mono">VortexDesk_Bridge.mq5</span> v2.40 in <span className="font-mono">MQL5/Experts/</span> and press <strong>F7</strong>. Uses live ticks, directional rounding, filling fallback, and multi-stage stop widening so orders pass broker stop rules.
             </li>
             <li>
-              <strong className="font-semibold text-slate-900 dark:text-white block">2. Allow Your Published URL in MT5</strong>
-              Open <span className="font-medium">Tools → Options → Expert Advisors</span>, enable{' '}
-              <em>Allow WebRequest for listed URL</em>, and add your <strong>published</strong> app URL (not a private preview URL behind a login page).
+              <strong className="font-semibold text-slate-900 dark:text-white">2. Allow App URL:</strong> In MT5{' '}
+              <em>Tools → Options → Expert Advisors</em>, whitelist your app URL (no trailing slash).
             </li>
             <li>
-              <strong className="font-semibold text-slate-900 dark:text-white block">3. Attach &amp; Switch to Live Bridge</strong>
-              Drag the compiled EA onto any chart, paste your <span className="font-mono">X-MT5-Token</span> into <span className="font-mono">InpBridgeToken</span>, enable Algo Trading, and switch above to <strong>MT5 Live Bridge</strong>.
+              <strong className="font-semibold text-slate-900 dark:text-white">3. Paste Your Own Token:</strong> Attach the EA with your personal{' '}
+              <span className="font-mono">X-MT5-Token</span>, enable <strong>Algo Trading</strong>, and switch to{' '}
+              <strong>MT5 Live Only</strong>.
             </li>
           </ol>
 
-          <div className="pt-3 border-t border-slate-100 dark:border-slate-800 text-[11px] text-slate-500 dark:text-slate-400">
-            <strong className="font-semibold text-slate-800 dark:text-slate-200">No broker API key is needed.</strong>{' '}
-            MT5 executes orders locally through your logged-in brokerage account; only the <span className="font-mono">X-MT5-Token</span> above is required to link the EA to this dashboard.
+          <div className="pt-3 border-t border-slate-100 dark:border-slate-800 text-[11px] text-slate-500 dark:text-slate-400 flex items-center justify-between gap-2">
+            <span>
+              Rejected auth hits: <strong className="font-mono">{mt5.rejectedAttempts}</strong>
+              {mt5.lastRejectedAt ? ` (${formatAgo(mt5.lastRejectedAt)})` : ''}
+            </span>
+            <span className="font-mono">Private Workspace</span>
           </div>
+
+          {mt5.lastRejectedReason && (
+            <div className="rounded border border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/30 px-2.5 py-1.5 text-[11px] text-rose-700 dark:text-rose-300">
+              {mt5.lastRejectedReason}
+            </div>
+          )}
+
+          {selectedProfile && mt5.selectedBrokerName !== 'Not Configured' && (
+            <div className="text-[11px] text-slate-500 dark:text-slate-400">
+              Preset info: {selectedProfile.spreadProfile} · {selectedProfile.regulation}
+            </div>
+          )}
         </div>
       </div>
 
-      {/* Heartbeat Diagnostics & MT5 Error Decoder */}
-      <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f141f] p-5 space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h3 className="text-sm font-semibold text-slate-900 dark:text-white">No Heartbeat? Live Bridge Diagnostics</h3>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Check the <strong>Experts</strong> tab in MT5&apos;s bottom Toolbox panel for lines starting with <span className="font-mono">VortexDesk Heartbeat failed</span>.
-            </p>
-          </div>
-          <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
-            Rejected auth hits: {mt5.rejectedAttempts}
-            {mt5.lastRejectedAt ? ` · ${formatAgo(mt5.lastRejectedAt)}` : ''}
-          </span>
-        </div>
-
-        {!mt5.usingEnvSecret && (
-          <div className="rounded border border-amber-300/70 dark:border-amber-800/70 bg-amber-50/70 dark:bg-amber-950/25 px-3 py-2 text-xs text-amber-900 dark:text-amber-200">
-            Using an auto-generated session token. If this server restarts, the token changes—re-copy it into <span className="font-mono">InpBridgeToken</span> (or set <span className="font-mono">MT5_BRIDGE_SECRET</span> in your app Secrets to keep one permanent token).
-          </div>
-        )}
-
-        {mt5.lastRejectedReason && (
-          <div className="rounded border border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/30 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
-            Last rejected request from MT5: {mt5.lastRejectedReason}
-          </div>
-        )}
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 text-xs">
-          <div className="rounded border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/40 p-3">
-            <div className="font-mono font-semibold text-slate-900 dark:text-white">HTTP=302 / 403 / 404</div>
-            <p className="mt-1 text-[11px] text-slate-600 dark:text-slate-400">
-              Your <span className="font-mono">InpServerUrl</span> is a private preview URL behind login auth. Publish the app and use the public URL instead.
-            </p>
-          </div>
-          <div className="rounded border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/40 p-3">
-            <div className="font-mono font-semibold text-slate-900 dark:text-white">HTTP=401</div>
-            <p className="mt-1 text-[11px] text-slate-600 dark:text-slate-400">
-              The token pasted in <span className="font-mono">InpBridgeToken</span> does not match the active server token. Reveal and re-copy it above.
-            </p>
-          </div>
-          <div className="rounded border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/40 p-3">
-            <div className="font-mono font-semibold text-slate-900 dark:text-white">Err=4014</div>
-            <p className="mt-1 text-[11px] text-slate-600 dark:text-slate-400">
-              URL not whitelisted in MT5. Add the exact base URL (<span className="font-mono">https://...</span>) under <em>Tools → Options → Expert Advisors</em>.
-            </p>
-          </div>
-          <div className="rounded border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/40 p-3">
-            <div className="font-mono font-semibold text-slate-900 dark:text-white">No Log At All</div>
-            <p className="mt-1 text-[11px] text-slate-600 dark:text-slate-400">
-              Make sure the EA is attached to an open chart, the <strong>Algo Trading</strong> toolbar button is green, and the hat icon in the top-right corner of the chart is blue.
-            </p>
-          </div>
-        </div>
-      </div>
-
-      {/* Live EA Order Queue Table */}
+      {/* Live EA Order Queue Table (scoped strictly to this user) */}
       <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f141f] overflow-hidden">
         <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
-          <h3 className="text-sm font-semibold text-slate-900 dark:text-white">MT5 Execution Queue</h3>
-          <span className="text-xs text-slate-500 dark:text-slate-400">
-            Recent commands queued for {mt5.selectedBrokerName}
+          <h3 className="text-sm font-semibold text-slate-900 dark:text-white">Your MT5 Command Queue</h3>
+          <span className="text-xs font-mono text-slate-500 dark:text-slate-400">
+            {mt5.pendingCommands} queued · {mt5.recentCommands.length} recent
           </span>
         </div>
 
@@ -587,8 +790,8 @@ export function Mt5BridgeView({ snapshot, onChangeMode }: Mt5BridgeViewProps) {
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800/60">
               {mt5.recentCommands.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="px-4 py-8 text-center text-slate-500 dark:text-slate-400">
-                    No MT5 bridge commands queued yet. Switch to <strong>MT5 Live Bridge</strong> mode when your EA is ready.
+                  <td colSpan={7} className="px-4 py-7 text-center text-slate-500 dark:text-slate-400">
+                    No MT5 bridge commands queued in your workspace yet.
                   </td>
                 </tr>
               ) : (
@@ -618,6 +821,122 @@ export function Mt5BridgeView({ snapshot, onChangeMode }: Mt5BridgeViewProps) {
           </table>
         </div>
       </div>
+
+      {/* Compact Paged Broker Picker Modal */}
+      {pickerOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs">
+          <div className="w-full max-w-3xl rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f141f] shadow-2xl overflow-hidden flex flex-col max-h-[88vh]">
+            <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+                  Choose Your MT5 Broker
+                </h3>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  {filteredBrokers.length} brokers matching · Page {brokerPage + 1} of {totalPages}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPickerOpen(false)}
+                className="p-1.5 rounded-md text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+                aria-label="Close broker picker"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-4 space-y-3 border-b border-slate-100 dark:border-slate-800">
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  autoFocus
+                  placeholder="Search brokers..."
+                  value={brokerSearch}
+                  onChange={(e) => setBrokerSearch(e.target.value)}
+                  className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 pl-8.5 pr-3 py-2 text-xs text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                />
+              </div>
+
+              <div className="flex items-center gap-1 overflow-x-auto pb-0.5">
+                {BROKER_CATEGORIES.map((cat) => (
+                  <button
+                    key={cat}
+                    type="button"
+                    onClick={() => setBrokerCategory(cat)}
+                    className={`px-2.5 py-1 text-[11px] font-medium rounded whitespace-nowrap shrink-0 transition-colors ${
+                      brokerCategory === cat
+                        ? 'bg-slate-900 text-white dark:bg-sky-600'
+                        : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
+                    {cat}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="p-4 grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2.5">
+              {pagedBrokers.map((broker) => {
+                const active = mt5.selectedBrokerId === broker.id && mt5.selectedBrokerName !== 'Not Configured';
+                return (
+                  <button
+                    key={broker.id}
+                    type="button"
+                    onClick={() => handleSelectBroker(broker)}
+                    disabled={savingBroker}
+                    className={`text-left rounded-lg border p-3 transition-colors flex items-center gap-2.5 ${
+                      active
+                        ? 'border-sky-500 bg-sky-50/70 dark:bg-sky-950/30'
+                        : 'border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700 bg-white dark:bg-slate-900/40'
+                    }`}
+                  >
+                    <BrokerLogo brokerId={broker.id} name={broker.name} size="md" />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="text-xs font-semibold text-slate-900 dark:text-white truncate">
+                          {broker.name}
+                        </span>
+                        {active && <Check className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400 shrink-0" />}
+                      </div>
+                      <div className="text-[10px] font-mono text-slate-500 dark:text-slate-400 truncate">
+                        {broker.sampleServer}
+                        {broker.symbolSuffix ? ` (${broker.symbolSuffix})` : ''}
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="px-4 py-3 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-xs">
+              <span className="text-slate-500 dark:text-slate-400">
+                Showing {pagedBrokers.length} of {filteredBrokers.length}
+              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={brokerPage === 0}
+                  onClick={() => setBrokerPage((p) => Math.max(0, p - 1))}
+                  className="inline-flex items-center gap-1 rounded border border-slate-200 dark:border-slate-700 px-2.5 py-1 disabled:opacity-40 hover:bg-slate-50 dark:hover:bg-slate-800"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                  Prev
+                </button>
+                <button
+                  type="button"
+                  disabled={brokerPage >= totalPages - 1}
+                  onClick={() => setBrokerPage((p) => Math.min(totalPages - 1, p + 1))}
+                  className="inline-flex items-center gap-1 rounded border border-slate-200 dark:border-slate-700 px-2.5 py-1 disabled:opacity-40 hover:bg-slate-50 dark:hover:bg-slate-800"
+                >
+                  Next
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

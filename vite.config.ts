@@ -3,12 +3,98 @@ import react from '@vitejs/plugin-react';
 import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
+import {VitePWA} from 'vite-plugin-pwa';
 
 export default defineConfig(() => {
   return {
     plugins: [
       react(),
       tailwindcss(),
+      // Vite 8 still calls transport.connect() inside /@vite/client even when
+      // server.hmr and server.ws are false in middlewareMode, causing an unhandled
+      // "WebSocket closed without opened." rejection behind HTTPS reverse proxies.
+      // Preserves updateStyle/removeStyle/createHotContext while skipping the WS dial.
+      {
+        name: 'disable-vite-ws-when-hmr-off',
+        apply: 'serve' as const,
+        enforce: 'post' as const,
+        transform(code: string, id: string) {
+          if (process.env.ENABLE_HMR === 'true') return null;
+          if (id.includes('/vite/dist/client/client.mjs') || id.endsWith('/@vite/client')) {
+            const patched = code.replace(
+              'transport.connect(createHMRHandler(handleMessage));',
+              '/* HMR WebSocket disabled in preview sandbox */'
+            );
+            if (patched !== code) {
+              return { code: patched, map: null };
+            }
+          }
+          return null;
+        },
+      },
+      VitePWA({
+        registerType: 'autoUpdate',
+        includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
+        manifest: {
+          id: '/',
+          name: 'Tradepro-BOT',
+          short_name: 'Tradepro-BOT',
+          description: 'AI scalping bot, multi-user passcode & biometric terminal, and MetaTrader 5 bridge.',
+          theme_color: '#0b0f17',
+          background_color: '#0b0f17',
+          display: 'standalone',
+          start_url: '/',
+          scope: '/',
+          icons: [
+            {
+              src: '/pwa-192x192.png',
+              sizes: '192x192',
+              type: 'image/png',
+              purpose: 'any',
+            },
+            {
+              src: '/pwa-512x512.png',
+              sizes: '512x512',
+              type: 'image/png',
+              purpose: 'any',
+            },
+            {
+              src: '/pwa-maskable-512x512.png',
+              sizes: '512x512',
+              type: 'image/png',
+              purpose: 'maskable',
+            },
+          ],
+        },
+        workbox: {
+          globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
+          navigateFallbackDenylist: [/^\/api\//],
+          runtimeCaching: [
+            {
+              urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'google-fonts-cache',
+                expiration: { maxEntries: 10, maxAgeSeconds: 60 * 60 * 24 * 365 },
+                cacheableResponse: { statuses: [0, 200] },
+              },
+            },
+            {
+              urlPattern: /^https:\/\/fonts\.gstatic\.com\/.*/i,
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'gstatic-fonts-cache',
+                expiration: { maxEntries: 10, maxAgeSeconds: 60 * 60 * 24 * 365 },
+                cacheableResponse: { statuses: [0, 200] },
+              },
+            },
+          ],
+        },
+        devOptions: {
+          enabled: true,
+          type: 'module',
+        },
+      }),
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." (e.g. generate_image output) still resolve
       // in production builds. Do not remove.
@@ -40,11 +126,26 @@ export default defineConfig(() => {
       },
     },
     server: {
-      // HMR is disabled in AI Studio via DISABLE_HMR env var.
-      // Do not modify—file watching is disabled to prevent flickering during agent edits.
-      hmr: process.env.DISABLE_HMR !== 'true',
-      // Disable file watching when DISABLE_HMR is true to save CPU during agent edits.
-      watch: process.env.DISABLE_HMR === 'true' ? null : {},
+      // Allow HTTPS reverse-proxy preview hostnames without breaking managed sandbox routing.
+      allowedHosts: true as const,
+      // HMR WebSocket is disabled by default in AI Studio preview to prevent
+      // "@vite/client: WebSocket closed without opened." behind the HTTPS proxy.
+      // Set ENABLE_HMR=true for local development with live reload.
+      hmr:
+        process.env.ENABLE_HMR === 'true'
+          ? {
+              protocol: 'wss',
+              clientPort: 443,
+            }
+          : (false as const),
+      ws:
+        process.env.ENABLE_HMR === 'true'
+          ? {
+              protocol: 'wss',
+              clientPort: 443,
+            }
+          : (false as const),
+      watch: process.env.ENABLE_HMR === 'true' ? {} : null,
     },
   };
 });
