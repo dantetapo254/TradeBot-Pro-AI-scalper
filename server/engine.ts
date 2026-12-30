@@ -1,6 +1,8 @@
 import crypto from 'crypto';
 import type {
   AccountSnapshot,
+  AutopilotBasketStatus,
+  AutopilotLadderConfig,
   BacktestResult,
   BotSnapshot,
   BreakoutSignal,
@@ -24,6 +26,7 @@ import type {
   Timeframe,
 } from '../src/types/trading.ts';
 import {
+  DEFAULT_AUTOPILOT_LADDER,
   DEFAULT_RISK_SETTINGS,
   INSTRUMENT_MAP,
   INSTRUMENTS,
@@ -35,6 +38,7 @@ import {
   chooseRegimeStrategy,
   computeIndicators,
   detectCandlestickPatterns,
+  evaluateRawPriceDirection,
   evaluateScalpSignal,
   roundPrice,
 } from '../src/lib/indicators.ts';
@@ -134,6 +138,25 @@ export class ScalpingEngine {
   private circuitBreakerTripped = false;
   private circuitBreakerReason: string | null = null;
   private latencies: number[] = [];
+
+  // Autopilot v5 Ladder Basket runtime state
+  private ladderState: {
+    symbol: string | null;
+    direction: OrderSide | null;
+    groupIndex: number;
+    tradesInGroup: number;
+    lastGroupAnchorPrice: number | null;
+    lastTradeOpenedAt: number;
+    lastBasketClosedAt: number;
+  } = {
+    symbol: null,
+    direction: null,
+    groupIndex: 0,
+    tradesInGroup: 0,
+    lastGroupAnchorPrice: null,
+    lastTradeOpenedAt: 0,
+    lastBasketClosedAt: 0,
+  };
 
   // Per-user private MT5 Bridge state (zero shared/hardcoded secrets, SHA-256 timing-safe auth)
   private mt5Token: string | null = null;
@@ -650,6 +673,8 @@ export class ScalpingEngine {
       this.mt5ReportedPositionsAt !== null &&
       now - this.mt5ReportedPositionsAt < 20_000;
 
+    const hasLadderMode = this.riskSettings.activeStrategy === 'autopilot_ladder';
+
     for (const pos of this.positions) {
       const state = this.symbols.get(pos.symbol);
       if (!state) continue;
@@ -657,6 +682,7 @@ export class ScalpingEngine {
       // Never run fake simulated TP/SL/reversal math against real MT5 live orders
       if (pos.executionMode === 'mt5_live') {
         if (pos.mt5Ticket === null || this.mt5ManualTickets.has(pos.mt5Ticket)) continue;
+        if (hasLadderMode || pos.strategy === 'autopilot_ladder') continue;
         if (
           hasFreshMt5Sync &&
           this.riskSettings.quickProfitEnabled &&
@@ -674,6 +700,11 @@ export class ScalpingEngine {
       pos.unrealizedPnl = Math.round(pnl * 100) / 100;
       pos.unrealizedPnlPct = Math.round((pnl / Math.max(this.balance, 1)) * 10000) / 100;
       if (pnl > pos.peakPnl) pos.peakPnl = pnl;
+
+      // Autopilot v5 Ladder positions close strictly via basket exit (no individual SL/TP/reversal)
+      if (hasLadderMode || pos.strategy === 'autopilot_ladder' || (pos.stopLoss === 0 && pos.takeProfit === 0)) {
+        continue;
+      }
 
       const rMultiple = pos.initialRiskUsd > 0 ? pnl / pos.initialRiskUsd : 0;
 
@@ -747,14 +778,41 @@ export class ScalpingEngine {
       }
     }
 
-    // Collective Profit Target Cycle: when combined floating P/L of bot's open trades hits target (e.g. $5), close ALL bot trades and open fresh ones
+    // Collective / Autopilot v5 Basket Exit
     const canEvaluateCollective = this.executionMode !== 'mt5_live' || hasFreshMt5Sync;
-    const managedPositions = this.positions.filter(
-      (p) =>
-        p.executionMode === this.executionMode &&
-        (p.mt5Ticket === null || !this.mt5ManualTickets.has(p.mt5Ticket))
-    );
-    if (
+    const managedPositions = this.positions.filter((p) => this.isBotManagedPosition(p));
+
+    if (hasLadderMode) {
+      const cfg = this.getLadderConfig();
+      const basketTargetUsd = this.computeLadderBasketTargetUsd(cfg);
+      if (managedPositions.length === 0) {
+        if (this.ladderState.symbol !== null || this.ladderState.tradesInGroup > 0 || this.ladderState.groupIndex > 0) {
+          this.resetLadderState(this.ladderState.lastBasketClosedAt || now);
+        }
+      } else if (canEvaluateCollective && basketTargetUsd > 0 && now - this.lastCollectiveCycleAt > 1500) {
+        const basketPnl = managedPositions.reduce((sum, p) => sum + p.unrealizedPnl, 0);
+        if (basketPnl > basketTargetUsd) {
+          const closedCount = managedPositions.length;
+          const closedGroup = this.ladderState.groupIndex;
+          const roundedPnl = Math.round(basketPnl * 100) / 100;
+          this.lastCollectiveCycleAt = now;
+          for (const mp of managedPositions) {
+            this.closePositionInternal(mp.id, 'TP');
+          }
+          this.resetLadderState(now);
+          const actionMsg = `Autopilot Basket TP +$${roundedPnl.toFixed(2)} (> $${basketTargetUsd.toFixed(2)}) — closed ${closedCount} trade(s) through G${closedGroup}, cooling ${cfg.freshGroupCooldownSec}s`;
+          this.lastActionText = actionMsg;
+          this.emit('alert', {
+            id: `AP-${now}`,
+            severity: 'success',
+            title: 'Autopilot v5 Basket Closed',
+            message: actionMsg,
+            timestamp: now,
+          });
+          this.persistState();
+        }
+      }
+    } else if (
       canEvaluateCollective &&
       this.riskSettings.collectiveProfitEnabled &&
       this.riskSettings.collectiveProfitTargetUsd > 0 &&
@@ -994,6 +1052,11 @@ export class ScalpingEngine {
       }
     }
 
+    if (this.riskSettings.activeStrategy === 'autopilot_ladder') {
+      this.runAutopilotLadderScheduler(now, isRunningActive, mt5Status);
+      return;
+    }
+
     for (const state of this.symbols.values()) {
       const sym = state.config.symbol;
       if (!watched.has(sym)) continue;
@@ -1208,6 +1271,277 @@ export class ScalpingEngine {
     return false;
   }
 
+  private getLadderConfig(): AutopilotLadderConfig {
+    return {
+      ...DEFAULT_AUTOPILOT_LADDER,
+      ...(this.riskSettings.autopilotLadder || {}),
+    };
+  }
+
+  private resetLadderState(lastBasketClosedAt = 0): void {
+    this.ladderState = {
+      symbol: null,
+      direction: null,
+      groupIndex: 0,
+      tradesInGroup: 0,
+      lastGroupAnchorPrice: null,
+      lastTradeOpenedAt: 0,
+      lastBasketClosedAt,
+    };
+  }
+
+  private computeLadderLot(cfg: AutopilotLadderConfig, groupIndex: number): number {
+    const raw = cfg.group0Lot + groupIndex * cfg.lotIncrementPerGroup;
+    return Math.max(0.001, Math.min(500, Math.round(raw * 1000) / 1000));
+  }
+
+  private computeLadderBasketTargetUsd(cfg: AutopilotLadderConfig): number {
+    if (cfg.basketExitMode === 'percent_equity') {
+      const equity =
+        this.executionMode === 'mt5_live' && this.mt5AccountEquity !== null
+          ? this.mt5AccountEquity
+          : this.computeEquity();
+      return Math.max(0.01, Math.round(((equity * cfg.basketExitValue) / 100) * 100) / 100);
+    }
+    return Math.max(0.01, Math.round(cfg.basketExitValue * 100) / 100);
+  }
+
+  private getAutopilotBasketStatus(): AutopilotBasketStatus | null {
+    if (this.riskSettings.activeStrategy !== 'autopilot_ladder') return null;
+    const cfg = this.getLadderConfig();
+    const managed = this.positions.filter((p) => this.isBotManagedPosition(p));
+    const basketPnl = Math.round(managed.reduce((sum, p) => sum + p.unrealizedPnl, 0) * 100) / 100;
+    const basketTargetUsd = this.computeLadderBasketTargetUsd(cfg);
+    const now = Date.now();
+    const activeSym = this.ladderState.symbol || this.riskSettings.watchedSymbols[0] || null;
+    const symState = activeSym ? this.symbols.get(activeSym) : undefined;
+    const liveQuote = symState ? this.findBrokerQuote(symState.config) : null;
+    const point = liveQuote && liveQuote.point > 0 ? liveQuote.point : symState?.config.pointValue ?? 0.0001;
+    const digits = liveQuote && liveQuote.digits >= 0 ? liveQuote.digits : symState?.config.digits ?? 5;
+    const distPrice = cfg.groupDistancePoints * point;
+    const factor = Math.pow(10, Math.min(8, Math.max(0, digits)));
+    const nextGroupTriggerPrice =
+      this.ladderState.lastGroupAnchorPrice !== null && this.ladderState.direction !== null
+        ? Math.round(
+            (this.ladderState.direction === 'BUY'
+              ? this.ladderState.lastGroupAnchorPrice - distPrice
+              : this.ladderState.lastGroupAnchorPrice + distPrice) * factor
+          ) / factor
+        : null;
+
+    let phase: AutopilotBasketStatus['phase'] = 'idle';
+    let cooldownRemainingSec = 0;
+    if (managed.length === 0) {
+      const elapsed = now - this.ladderState.lastBasketClosedAt;
+      const waitMs = cfg.freshGroupCooldownSec * 1000;
+      if (this.ladderState.lastBasketClosedAt > 0 && elapsed < waitMs) {
+        phase = 'cooldown';
+        cooldownRemainingSec = Math.ceil((waitMs - elapsed) / 1000);
+      } else {
+        phase = 'idle';
+      }
+    } else if (this.ladderState.tradesInGroup < cfg.tradesPerGroup) {
+      phase = 'filling_group';
+      const elapsed = now - this.ladderState.lastTradeOpenedAt;
+      const waitMs = cfg.tradeIntervalSec * 1000;
+      if (elapsed < waitMs) {
+        cooldownRemainingSec = Math.ceil((waitMs - elapsed) / 1000);
+      }
+    } else {
+      phase = 'waiting_distance';
+    }
+
+    return {
+      symbol: this.ladderState.symbol || activeSym,
+      direction: this.ladderState.direction,
+      groupIndex: this.ladderState.groupIndex,
+      tradesInGroup: this.ladderState.tradesInGroup,
+      tradesPerGroup: cfg.tradesPerGroup,
+      totalBasketTrades: managed.length,
+      currentLot: this.computeLadderLot(cfg, this.ladderState.groupIndex),
+      basketPnl,
+      basketTargetUsd,
+      lastGroupAnchorPrice: this.ladderState.lastGroupAnchorPrice,
+      nextGroupTriggerPrice,
+      phase,
+      cooldownRemainingSec,
+    };
+  }
+
+  private runAutopilotLadderScheduler(
+    now: number,
+    isRunningActive: boolean,
+    mt5Status: Mt5BridgeStatus | null
+  ): void {
+    const cfg = this.getLadderConfig();
+    const managed = this.positions.filter((p) => this.isBotManagedPosition(p));
+    const preferredSymbol =
+      (managed.length > 0 && this.ladderState.symbol ? this.ladderState.symbol : this.riskSettings.watchedSymbols[0]) ||
+      Array.from(this.symbols.keys())[0];
+    const state = preferredSymbol ? this.symbols.get(preferredSymbol) : undefined;
+    if (!state) return;
+
+    const sym = state.config.symbol;
+    const tfCandles = state.candles[cfg.signalTimeframe] || state.candles['1m'];
+    const liveQuote = this.findBrokerQuote(state.config);
+    const useLiveQuote = Boolean(liveQuote && liveQuote.bid > 0 && liveQuote.ask > 0);
+    const ask = useLiveQuote ? liveQuote!.ask : state.ask;
+    const bid = useLiveQuote ? liveQuote!.bid : state.bid;
+    const point = useLiveQuote && liveQuote!.point > 0 ? liveQuote!.point : state.config.pointValue;
+    const distPrice = cfg.groupDistancePoints * point;
+
+    // Emit raw-price direction status periodically for signals feed
+    if (now - state.lastSignalAt >= 12_000) {
+      const dir = evaluateRawPriceDirection(tfCandles, cfg.rawPriceWindow);
+      if (dir) {
+        this.signals.unshift({
+          id: `SIG-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
+          symbol: sym,
+          side: dir.side,
+          strategy: 'autopilot_ladder',
+          strategyLabel: `Autopilot v5 · G${this.ladderState.groupIndex}`,
+          confidence: 80,
+          triggerPrice: dir.side === 'BUY' ? ask : bid,
+          stopLoss: 0,
+          takeProfit: 0,
+          riskReward: 0,
+          patternName: null,
+          reason: `Raw price ${dir.side === 'BUY' ? '>' : '<'} ${dir.windowUsed} bars ago on ${cfg.signalTimeframe} (no indicators)`,
+          rsi14: Math.round(state.indicators1m.rsi14 * 10) / 10,
+          volumeRatio: 1,
+          spreadPoints: state.spreadPoints,
+          timestamp: now,
+          status: 'active',
+        });
+        if (this.signals.length > 40) this.signals.pop();
+        state.lastSignalAt = now;
+      }
+    }
+
+    if (!isRunningActive) return;
+    if (this.executionMode === 'mt5_live' && (!mt5Status || !mt5Status.connected || mt5Status.accountMatched === false)) {
+      return;
+    }
+
+    const activeCount = this.countActiveTrades();
+    const canOpenMore = activeCount < this.riskSettings.maxConcurrentTrades;
+
+    const executeLadderEntry = (side: OrderSide, groupIdx: number, tradeNumInGroup: number, entryPrice: number) => {
+      const lotSize = this.computeLadderLot(cfg, groupIdx);
+      const label = `Autopilot v5 G${groupIdx} #${tradeNumInGroup}/${cfg.tradesPerGroup}`;
+      if (this.executionMode === 'mt5_live') {
+        this.enqueueLiveMt5Order({
+          symbol: sym,
+          side,
+          lotSize,
+          strategyLabel: label,
+          skipStops: true,
+        });
+      } else {
+        this.openPositionInternal({
+          symbol: sym,
+          side,
+          lotSize,
+          strategy: 'autopilot_ladder',
+          strategyLabel: label,
+          skipStops: true,
+        });
+      }
+      this.ladderState.symbol = sym;
+      this.ladderState.direction = side;
+      this.ladderState.groupIndex = groupIdx;
+      this.ladderState.tradesInGroup = tradeNumInGroup;
+      if (tradeNumInGroup === 1) {
+        this.ladderState.lastGroupAnchorPrice = entryPrice;
+      }
+      this.ladderState.lastTradeOpenedAt = now;
+      this.lastActionText = `Autopilot G${groupIdx} #${tradeNumInGroup}/${cfg.tradesPerGroup} ${side} ${lotSize.toFixed(2)} ${sym} @ ${entryPrice}`;
+      this.persistState();
+    };
+
+    // Case 1: Fresh basket (no open bot trades)
+    if (managed.length === 0) {
+      const cooldownWaitMs = cfg.freshGroupCooldownSec * 1000;
+      if (this.ladderState.lastBasketClosedAt > 0 && now - this.ladderState.lastBasketClosedAt < cooldownWaitMs) {
+        const rem = Math.ceil((cooldownWaitMs - (now - this.ladderState.lastBasketClosedAt)) / 1000);
+        this.lastActionText = `Autopilot Ladder: Fresh group cooldown ${rem}s`;
+        return;
+      }
+      if (!canOpenMore) {
+        this.lastActionText = `Autopilot Ladder: Max open trades (${activeCount}/${this.riskSettings.maxConcurrentTrades}) reached — raise Max Trades`;
+        return;
+      }
+      const dir = evaluateRawPriceDirection(tfCandles, cfg.rawPriceWindow);
+      if (!dir) {
+        this.lastActionText = `Autopilot Ladder: Waiting for raw price movement on ${cfg.signalTimeframe}`;
+        return;
+      }
+      try {
+        executeLadderEntry(dir.side, 0, 1, dir.side === 'BUY' ? ask : bid);
+      } catch (err) {
+        this.lastActionText = err instanceof Error ? err.message : 'Unable to open Autopilot G0 trade';
+      }
+      return;
+    }
+
+    // Re-sync ladder state if positions exist after restart/hydration
+    if (!this.ladderState.direction || !this.ladderState.symbol) {
+      const oldest = managed[managed.length - 1];
+      this.ladderState.symbol = oldest.symbol;
+      this.ladderState.direction = oldest.side;
+      this.ladderState.groupIndex = Math.floor((managed.length - 1) / cfg.tradesPerGroup);
+      this.ladderState.tradesInGroup = ((managed.length - 1) % cfg.tradesPerGroup) + 1;
+      this.ladderState.lastGroupAnchorPrice = managed[0].entryPrice;
+      this.ladderState.lastTradeOpenedAt = managed[0].openedAt;
+    }
+
+    const dir = this.ladderState.direction;
+    const entryPrice = dir === 'BUY' ? ask : bid;
+
+    // Case 2: Filling current group (staggered wait between EACH single trade inside group)
+    if (this.ladderState.tradesInGroup < cfg.tradesPerGroup) {
+      const waitMs = cfg.tradeIntervalSec * 1000;
+      const elapsed = now - this.ladderState.lastTradeOpenedAt;
+      if (elapsed < waitMs) {
+        const rem = Math.ceil((waitMs - elapsed) / 1000);
+        this.lastActionText = `Autopilot G${this.ladderState.groupIndex} (${this.ladderState.tradesInGroup}/${cfg.tradesPerGroup}) — next trade in ${rem}s`;
+        return;
+      }
+      if (!canOpenMore) {
+        this.lastActionText = `Autopilot G${this.ladderState.groupIndex}: Max trades (${activeCount}/${this.riskSettings.maxConcurrentTrades}) reached — raise Max Trades for full group`;
+        return;
+      }
+      try {
+        executeLadderEntry(dir, this.ladderState.groupIndex, this.ladderState.tradesInGroup + 1, entryPrice);
+      } catch (err) {
+        this.lastActionText = err instanceof Error ? err.message : 'Unable to add Autopilot group trade';
+      }
+      return;
+    }
+
+    // Case 3: Current group full — wait for adverse distance (points) before opening next group
+    const anchor = this.ladderState.lastGroupAnchorPrice ?? entryPrice;
+    const movedAdverse = dir === 'BUY' ? entryPrice <= anchor - distPrice : entryPrice >= anchor + distPrice;
+    if (movedAdverse) {
+      if (!canOpenMore) {
+        this.lastActionText = `Autopilot G${this.ladderState.groupIndex + 1} ready — Max trades (${activeCount}/${this.riskSettings.maxConcurrentTrades}) reached`;
+        return;
+      }
+      try {
+        executeLadderEntry(dir, this.ladderState.groupIndex + 1, 1, entryPrice);
+      } catch (err) {
+        this.lastActionText = err instanceof Error ? err.message : 'Unable to open next Autopilot group';
+      }
+    } else {
+      const triggerPx = dir === 'BUY' ? anchor - distPrice : anchor + distPrice;
+      const basketPnl = managed.reduce((sum, p) => sum + p.unrealizedPnl, 0);
+      const targetUsd = this.computeLadderBasketTargetUsd(cfg);
+      const factor = Math.pow(10, Math.min(6, state.config.digits));
+      const shownTrigger = Math.round(triggerPx * factor) / factor;
+      this.lastActionText = `Autopilot G${this.ladderState.groupIndex} full — Basket ${basketPnl >= 0 ? '+' : ''}$${basketPnl.toFixed(2)}/$${targetUsd.toFixed(2)}, G${this.ladderState.groupIndex + 1} @ ${shownTrigger}`;
+    }
+  }
+
   public enqueueLiveMt5Order(params: {
     symbol: string;
     side: OrderSide;
@@ -1215,6 +1549,7 @@ export class ScalpingEngine {
     stopLoss?: number;
     takeProfit?: number;
     strategyLabel?: string;
+    skipStops?: boolean;
   }): Mt5OrderCommand {
     const state = this.symbols.get(params.symbol);
     if (!state) throw new Error(`Unsupported symbol: ${params.symbol}`);
@@ -1269,7 +1604,12 @@ export class ScalpingEngine {
     let slDistance = roundToDigits(safe.slDist);
     let tpDistance = roundToDigits(safe.tpDist);
 
-    if (useLiveQuote) {
+    if (params.skipStops) {
+      stopLoss = 0;
+      takeProfit = 0;
+      slDistance = 0;
+      tpDistance = 0;
+    } else if (useLiveQuote) {
       // Anchor strictly to the broker's real live Bid/Ask & directional rounding
       const floorDist = safe.minBrokerFloor;
       let rawSl =
@@ -1320,7 +1660,7 @@ export class ScalpingEngine {
       const vDigits = vstep >= 1 ? 0 : vstep >= 0.1 ? 1 : vstep >= 0.01 ? 2 : 3;
       cleanLots = Number(cleanLots.toFixed(vDigits));
     }
-    if (point > 0 && slDistance < point * 10) {
+    if (!params.skipStops && point > 0 && slDistance < point * 10) {
       slDistance = roundToDigits(point * 25);
     }
 
@@ -1581,6 +1921,7 @@ export class ScalpingEngine {
     takeProfit?: number;
     strategy?: StrategyId;
     strategyLabel?: string;
+    skipStops?: boolean;
   }): OpenPosition {
     const startHr = performance.now();
     const state = this.symbols.get(params.symbol);
@@ -1596,26 +1937,31 @@ export class ScalpingEngine {
       this.riskSettings.tpAtrMultiplier
     );
 
-    let stopLoss =
-      params.stopLoss && Number.isFinite(params.stopLoss) && params.stopLoss > 0
-        ? roundPrice(params.stopLoss, cfg)
-        : roundPrice(params.side === 'BUY' ? entry - safe.slDist : entry + safe.slDist, cfg);
+    let stopLoss = 0;
+    let takeProfit = 0;
+    let initialRiskUsd = 0;
+    if (!params.skipStops) {
+      stopLoss =
+        params.stopLoss && Number.isFinite(params.stopLoss) && params.stopLoss > 0
+          ? roundPrice(params.stopLoss, cfg)
+          : roundPrice(params.side === 'BUY' ? entry - safe.slDist : entry + safe.slDist, cfg);
 
-    let takeProfit =
-      params.takeProfit && Number.isFinite(params.takeProfit) && params.takeProfit > 0
-        ? roundPrice(params.takeProfit, cfg)
-        : roundPrice(params.side === 'BUY' ? entry + safe.tpDist : entry - safe.tpDist, cfg);
+      takeProfit =
+        params.takeProfit && Number.isFinite(params.takeProfit) && params.takeProfit > 0
+          ? roundPrice(params.takeProfit, cfg)
+          : roundPrice(params.side === 'BUY' ? entry + safe.tpDist : entry - safe.tpDist, cfg);
 
-    if (params.side === 'BUY') {
-      if (stopLoss >= entry - safe.minBrokerFloor) stopLoss = roundPrice(entry - safe.slDist, cfg);
-      if (takeProfit <= entry + safe.minBrokerFloor) takeProfit = roundPrice(entry + safe.tpDist, cfg);
-    } else {
-      if (stopLoss <= entry + safe.minBrokerFloor) stopLoss = roundPrice(entry + safe.slDist, cfg);
-      if (takeProfit >= entry - safe.minBrokerFloor) takeProfit = roundPrice(entry - safe.tpDist, cfg);
+      if (params.side === 'BUY') {
+        if (stopLoss >= entry - safe.minBrokerFloor) stopLoss = roundPrice(entry - safe.slDist, cfg);
+        if (takeProfit <= entry + safe.minBrokerFloor) takeProfit = roundPrice(entry + safe.tpDist, cfg);
+      } else {
+        if (stopLoss <= entry + safe.minBrokerFloor) stopLoss = roundPrice(entry + safe.slDist, cfg);
+        if (takeProfit >= entry - safe.minBrokerFloor) takeProfit = roundPrice(entry - safe.tpDist, cfg);
+      }
+
+      const slDistance = Math.abs(entry - stopLoss);
+      initialRiskUsd = Math.round(slDistance * params.lotSize * cfg.contractSize * 100) / 100;
     }
-
-    const slDistance = Math.abs(entry - stopLoss);
-    const initialRiskUsd = Math.round(slDistance * params.lotSize * cfg.contractSize * 100) / 100;
     const latencyMs = Math.max(1, Math.round((performance.now() - startHr) * 10 + 3 + Math.random() * 6));
     this.latencies.push(latencyMs);
     if (this.latencies.length > 60) this.latencies.shift();
@@ -1828,6 +2174,7 @@ export class ScalpingEngine {
     this.maxConsecutiveLossesHit = 0;
     this.lastCollectiveCycleAt = 0;
     this.lastLossWarningAt = 0;
+    this.resetLadderState(0);
     this.mt5SessionStartBalance = this.mt5AccountBalance;
     this.botPaused = false;
     this.sessionStartedAt = Date.now();
@@ -1917,6 +2264,59 @@ export class ScalpingEngine {
     if (typeof patch.collectiveReopenOnClose === 'boolean') {
       next.collectiveReopenOnClose = patch.collectiveReopenOnClose;
     }
+    if (patch.autopilotLadder && typeof patch.autopilotLadder === 'object') {
+      const prev = this.riskSettings.autopilotLadder ?? DEFAULT_AUTOPILOT_LADDER;
+      const incoming = patch.autopilotLadder;
+      const validTf: Timeframe[] = ['15s', '1m', '5m', '15m'];
+      next.autopilotLadder = {
+        rawPriceWindow:
+          typeof incoming.rawPriceWindow === 'number' && Number.isFinite(incoming.rawPriceWindow)
+            ? Math.max(1, Math.min(200, Math.round(incoming.rawPriceWindow)))
+            : prev.rawPriceWindow,
+        signalTimeframe:
+          incoming.signalTimeframe && validTf.includes(incoming.signalTimeframe)
+            ? incoming.signalTimeframe
+            : prev.signalTimeframe,
+        freshGroupCooldownSec:
+          typeof incoming.freshGroupCooldownSec === 'number' && Number.isFinite(incoming.freshGroupCooldownSec)
+            ? Math.max(0, Math.min(3600, Math.round(incoming.freshGroupCooldownSec)))
+            : prev.freshGroupCooldownSec,
+        tradeIntervalSec:
+          typeof incoming.tradeIntervalSec === 'number' && Number.isFinite(incoming.tradeIntervalSec)
+            ? Math.max(1, Math.min(3600, Math.round(incoming.tradeIntervalSec)))
+            : prev.tradeIntervalSec,
+        tradesPerGroup:
+          typeof incoming.tradesPerGroup === 'number' && Number.isFinite(incoming.tradesPerGroup)
+            ? Math.max(1, Math.min(25, Math.round(incoming.tradesPerGroup)))
+            : prev.tradesPerGroup,
+        group0Lot:
+          typeof incoming.group0Lot === 'number' && Number.isFinite(incoming.group0Lot)
+            ? Math.max(0.001, Math.min(100, Math.round(incoming.group0Lot * 1000) / 1000))
+            : prev.group0Lot,
+        lotIncrementPerGroup:
+          typeof incoming.lotIncrementPerGroup === 'number' && Number.isFinite(incoming.lotIncrementPerGroup)
+            ? Math.max(0, Math.min(100, Math.round(incoming.lotIncrementPerGroup * 1000) / 1000))
+            : prev.lotIncrementPerGroup,
+        groupDistancePoints:
+          typeof incoming.groupDistancePoints === 'number' && Number.isFinite(incoming.groupDistancePoints)
+            ? Math.max(1, Math.min(500_000, Math.round(incoming.groupDistancePoints * 10) / 10))
+            : prev.groupDistancePoints,
+        basketExitMode:
+          incoming.basketExitMode === 'percent_equity' || incoming.basketExitMode === 'money'
+            ? incoming.basketExitMode
+            : prev.basketExitMode,
+        basketExitValue:
+          typeof incoming.basketExitValue === 'number' && Number.isFinite(incoming.basketExitValue)
+            ? Math.max(0.01, Math.min(1_000_000, Math.round(incoming.basketExitValue * 100) / 100))
+            : prev.basketExitValue,
+        magicNumber:
+          typeof incoming.magicNumber === 'number' && Number.isFinite(incoming.magicNumber)
+            ? Math.max(1, Math.min(2_147_483_647, Math.round(incoming.magicNumber)))
+            : prev.magicNumber,
+      };
+    } else if (!next.autopilotLadder) {
+      next.autopilotLadder = { ...DEFAULT_AUTOPILOT_LADDER };
+    }
     if (Array.isArray(patch.watchedSymbols)) {
       const valid = patch.watchedSymbols
         .filter((s): s is string => typeof s === 'string')
@@ -1925,10 +2325,14 @@ export class ScalpingEngine {
       if (valid.length > 0) next.watchedSymbols = Array.from(new Set(valid));
     }
 
+    const prevStrategy = this.riskSettings.activeStrategy;
     const symbolOrStrategyChanged =
-      next.activeStrategy !== this.riskSettings.activeStrategy ||
+      next.activeStrategy !== prevStrategy ||
       next.watchedSymbols.join(',') !== this.riskSettings.watchedSymbols.join(',');
     this.riskSettings = next;
+    if (prevStrategy === 'autopilot_ladder' && next.activeStrategy !== 'autopilot_ladder') {
+      this.resetLadderState(0);
+    }
     if (symbolOrStrategyChanged) {
       for (const sym of next.watchedSymbols) {
         const st = this.symbols.get(sym);
@@ -2596,9 +3000,16 @@ export class ScalpingEngine {
       const slice = candles.slice(0, i + 1);
       const ind = computeIndicators(slice);
       const pats = detectCandlestickPatterns(slice);
-      const sig = evaluateScalpSignal(slice, ind, pats, strategy);
+      const sig = evaluateScalpSignal(
+        slice,
+        ind,
+        pats,
+        strategy,
+        this.getLadderConfig().rawPriceWindow
+      );
       if (sig && sig.confidence >= this.riskSettings.minConfidence - 5) {
         const isBi = strategy === 'bidirectional_adaptive';
+        const isLadder = strategy === 'autopilot_ladder';
         const slDist = Math.max(
           ind.atr14 * (isBi ? Math.max(this.riskSettings.slAtrMultiplier, 1.5) : this.riskSettings.slAtrMultiplier),
           cfg.pointValue * cfg.spreadPoints * 2
@@ -2607,7 +3018,9 @@ export class ScalpingEngine {
           ? Math.max(ind.atr14 * 1.05, cfg.pointValue * cfg.spreadPoints * 3.0)
           : Math.max(ind.atr14 * this.riskSettings.tpAtrMultiplier, slDist * 1.4);
         const entry = bar.close;
-        const lots = calcLotSizeFromRisk(bal, this.riskSettings.riskPerTradePct, slDist, cfg);
+        const lots = isLadder
+          ? this.getLadderConfig().group0Lot
+          : calcLotSizeFromRisk(bal, this.riskSettings.riskPerTradePct, slDist, cfg);
         openPos = {
           side: sig.side,
           entry,
@@ -2752,6 +3165,7 @@ export class ScalpingEngine {
       lastActionText: this.lastActionText,
       lastActionLatencyMs: this.lastActionLatencyMs,
       activeStrategyDecision: this.activeStrategyDecision,
+      autopilotBasket: this.getAutopilotBasketStatus(),
       circuitBreakerTripped: this.circuitBreakerTripped,
       circuitBreakerReason: this.circuitBreakerReason,
       executionMode: this.executionMode,

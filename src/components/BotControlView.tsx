@@ -496,8 +496,52 @@ export function BotControlView({
             )}
           </div>
 
+          {/* Autopilot v5 Ladder Basket Live Status */}
+          {riskSettings.activeStrategy === 'autopilot_ladder' && account.autopilotBasket && (() => {
+            const b = account.autopilotBasket;
+            const pct = b.basketTargetUsd > 0 && b.basketPnl > 0
+              ? Math.min(100, Math.round((b.basketPnl / b.basketTargetUsd) * 100))
+              : 0;
+            const phaseLabel =
+              b.phase === 'cooldown'
+                ? `Cooldown ${b.cooldownRemainingSec ?? 0}s`
+                : b.phase === 'filling_group'
+                  ? b.cooldownRemainingSec && b.cooldownRemainingSec > 0
+                    ? `Next trade in ${b.cooldownRemainingSec}s`
+                    : 'Filling group'
+                  : b.phase === 'waiting_distance'
+                    ? b.nextGroupTriggerPrice !== null
+                      ? `Next G${b.groupIndex + 1} @ ${b.nextGroupTriggerPrice}`
+                      : 'Monitoring distance'
+                    : 'Ready for G0';
+            return (
+              <div className="rounded-xl bg-[#f0f7f2] dark:bg-emerald-950/25 border border-[#cfe5d6] dark:border-emerald-900/60 p-3 space-y-2 text-[11px]">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-emerald-900 dark:text-emerald-200">
+                    Autopilot v5 · G{b.groupIndex} ({b.tradesInGroup}/{b.tradesPerGroup}) {b.direction ? `· ${b.direction}` : ''}
+                  </span>
+                  <span className="font-mono tabular-nums text-emerald-800 dark:text-emerald-300">
+                    Lot {b.currentLot.toFixed(2)} · {b.totalBasketTrades} open
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2 text-slate-600 dark:text-slate-300">
+                  <span>{phaseLabel}</span>
+                  <span className="font-mono tabular-nums">
+                    {formatUsd(b.basketPnl, true)} / ${b.basketTargetUsd.toFixed(2)}
+                  </span>
+                </div>
+                <div className="h-1.5 rounded-full bg-white/80 dark:bg-slate-800 overflow-hidden">
+                  <div
+                    className="h-full rounded-full bg-[#15803d] dark:bg-emerald-500 transition-all"
+                    style={{ width: `${pct}%` }}
+                  />
+                </div>
+              </div>
+            );
+          })()}
+
           {/* Collective Profit Basket Progress Meter */}
-          {riskSettings.collectiveProfitEnabled && collectiveTarget > 0 && positions.length > 0 && (
+          {riskSettings.activeStrategy !== 'autopilot_ladder' && riskSettings.collectiveProfitEnabled && collectiveTarget > 0 && positions.length > 0 && (
             <div className="space-y-1">
               <div className="flex items-center justify-between text-[11px]">
                 <span className="font-medium text-emerald-700 dark:text-emerald-400">

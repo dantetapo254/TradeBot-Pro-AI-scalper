@@ -1,4 +1,4 @@
-import type { InstrumentConfig, StrategyMeta, RiskSettings } from '../types/trading';
+import type { AutopilotLadderConfig, InstrumentConfig, StrategyMeta, RiskSettings } from '../types/trading';
 
 export const INSTRUMENTS: InstrumentConfig[] = [
   {
@@ -302,6 +302,17 @@ export const STRATEGIES: StrategyMeta[] = [
     winRateHint: 'Win-rate focused',
   },
   {
+    id: 'autopilot_ladder',
+    name: 'Autopilot v5 Ladder Basket (No-Indicator)',
+    shortName: 'Autopilot v5 Ladder',
+    description:
+      'Raw-price direction logic with zero indicators: compares current price against N bars back on the signal timeframe, opens staggered trades per group, scales lots linearly on adverse point distance, and closes the entire basket when net profit exceeds your money or % equity target.',
+    idealRegime: 'Gold / FX mean-reversion cycles',
+    targetRiskReward: 'Basket Target ($ / % Equity)',
+    avgHoldTime: 'Staggered basket cycle',
+    winRateHint: 'Linear ladder recovery',
+  },
+  {
     id: 'multi_confluence',
     name: 'Multi-Confluence Adaptive',
     shortName: 'Multi-Confluence',
@@ -362,6 +373,20 @@ export const STRATEGY_MAP: Record<string, StrategyMeta> = Object.fromEntries(
   STRATEGIES.map((s) => [s.id, s])
 );
 
+export const DEFAULT_AUTOPILOT_LADDER: AutopilotLadderConfig = {
+  rawPriceWindow: 5,
+  signalTimeframe: '1m',
+  freshGroupCooldownSec: 5,
+  tradeIntervalSec: 30,
+  tradesPerGroup: 4,
+  group0Lot: 0.01,
+  lotIncrementPerGroup: 0.01,
+  groupDistancePoints: 300,
+  basketExitMode: 'money',
+  basketExitValue: 2.0,
+  magicNumber: 303400,
+};
+
 export const DEFAULT_RISK_SETTINGS: RiskSettings = {
   accountBalance: 50000,
   riskPerTradePct: 0.75,
@@ -393,5 +418,6 @@ export const DEFAULT_RISK_SETTINGS: RiskSettings = {
   collectiveProfitEnabled: true,
   collectiveProfitTargetUsd: 5,
   collectiveReopenOnClose: true,
+  autopilotLadder: { ...DEFAULT_AUTOPILOT_LADDER },
   watchedSymbols: ['EURUSD'],
 };

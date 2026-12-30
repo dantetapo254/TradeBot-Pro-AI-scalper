@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Loader2, Play, Plus, ShieldAlert, Zap } from 'lucide-react';
-import { INSTRUMENTS, STRATEGIES } from '../lib/instruments';
+import { DEFAULT_AUTOPILOT_LADDER, INSTRUMENTS, STRATEGIES } from '../lib/instruments';
 import { formatUsd } from '../lib/format';
 import { EquityCurveChart } from './EquityCurveChart';
 import type {
   AssetCategory,
+  AutopilotBasketExitMode,
+  AutopilotLadderConfig,
   BacktestResult,
   BotSnapshot,
   RiskSettings,
@@ -57,9 +59,19 @@ type NumericFieldKey =
   | 'dailyProfitTargetUsd'
   | 'minConfidence'
   | 'cooldownSec'
-  | 'maxSpreadMultiplier';
+  | 'maxSpreadMultiplier'
+  | 'ap_rawPriceWindow'
+  | 'ap_freshGroupCooldownSec'
+  | 'ap_tradeIntervalSec'
+  | 'ap_tradesPerGroup'
+  | 'ap_group0Lot'
+  | 'ap_lotIncrementPerGroup'
+  | 'ap_groupDistancePoints'
+  | 'ap_basketExitValue'
+  | 'ap_magicNumber';
 
 function toNumericStrings(rs: RiskSettings): Record<NumericFieldKey, string> {
+  const ap: AutopilotLadderConfig = { ...DEFAULT_AUTOPILOT_LADDER, ...(rs.autopilotLadder || {}) };
   return {
     quickProfitUsd: String(rs.quickProfitUsd ?? ''),
     collectiveProfitTargetUsd: String(rs.collectiveProfitTargetUsd ?? 5),
@@ -79,6 +91,15 @@ function toNumericStrings(rs: RiskSettings): Record<NumericFieldKey, string> {
     minConfidence: String(rs.minConfidence ?? ''),
     cooldownSec: String(rs.cooldownSec ?? ''),
     maxSpreadMultiplier: String(rs.maxSpreadMultiplier ?? ''),
+    ap_rawPriceWindow: String(ap.rawPriceWindow),
+    ap_freshGroupCooldownSec: String(ap.freshGroupCooldownSec),
+    ap_tradeIntervalSec: String(ap.tradeIntervalSec),
+    ap_tradesPerGroup: String(ap.tradesPerGroup),
+    ap_group0Lot: String(ap.group0Lot),
+    ap_lotIncrementPerGroup: String(ap.lotIncrementPerGroup),
+    ap_groupDistancePoints: String(ap.groupDistancePoints),
+    ap_basketExitValue: String(ap.basketExitValue),
+    ap_magicNumber: String(ap.magicNumber),
   };
 }
 
@@ -191,6 +212,21 @@ export function StrategiesRiskView({
         minConfidence: clampOrFallback(numInputs.minConfidence, draft.minConfidence, 1, 100),
         cooldownSec: clampOrFallback(numInputs.cooldownSec, draft.cooldownSec, 0, 86_400),
         maxSpreadMultiplier: clampOrFallback(numInputs.maxSpreadMultiplier, draft.maxSpreadMultiplier, 0.5, 50),
+        autopilotLadder: {
+          ...DEFAULT_AUTOPILOT_LADDER,
+          ...(draft.autopilotLadder || {}),
+          rawPriceWindow: clampOrFallback(numInputs.ap_rawPriceWindow, draft.autopilotLadder?.rawPriceWindow ?? 5, 1, 200, true),
+          signalTimeframe: draft.autopilotLadder?.signalTimeframe ?? '1m',
+          freshGroupCooldownSec: clampOrFallback(numInputs.ap_freshGroupCooldownSec, draft.autopilotLadder?.freshGroupCooldownSec ?? 5, 0, 3600, true),
+          tradeIntervalSec: clampOrFallback(numInputs.ap_tradeIntervalSec, draft.autopilotLadder?.tradeIntervalSec ?? 30, 1, 3600, true),
+          tradesPerGroup: clampOrFallback(numInputs.ap_tradesPerGroup, draft.autopilotLadder?.tradesPerGroup ?? 4, 1, 25, true),
+          group0Lot: clampOrFallback(numInputs.ap_group0Lot, draft.autopilotLadder?.group0Lot ?? 0.01, 0.001, 100),
+          lotIncrementPerGroup: clampOrFallback(numInputs.ap_lotIncrementPerGroup, draft.autopilotLadder?.lotIncrementPerGroup ?? 0.01, 0, 100),
+          groupDistancePoints: clampOrFallback(numInputs.ap_groupDistancePoints, draft.autopilotLadder?.groupDistancePoints ?? 300, 1, 500_000),
+          basketExitMode: draft.autopilotLadder?.basketExitMode ?? 'money',
+          basketExitValue: clampOrFallback(numInputs.ap_basketExitValue, draft.autopilotLadder?.basketExitValue ?? 2.0, 0.01, 1_000_000),
+          magicNumber: clampOrFallback(numInputs.ap_magicNumber, draft.autopilotLadder?.magicNumber ?? 303400, 1, 2_147_483_647, true),
+        },
       };
       await onSaveSettings(payload);
       lastSyncedJsonRef.current = JSON.stringify(payload);
@@ -1003,6 +1039,276 @@ export function StrategiesRiskView({
           })}
         </div>
       </div>
+
+      {/* Autopilot v5 Ladder Basket Strategy Configuration */}
+      {(() => {
+        const ap: AutopilotLadderConfig = { ...DEFAULT_AUTOPILOT_LADDER, ...(draft.autopilotLadder || {}) };
+        const previewG0 = clampOrFallback(numInputs.ap_group0Lot, ap.group0Lot, 0.001, 100);
+        const previewInc = clampOrFallback(numInputs.ap_lotIncrementPerGroup, ap.lotIncrementPerGroup, 0, 100);
+        const previewPerGroup = clampOrFallback(numInputs.ap_tradesPerGroup, ap.tradesPerGroup, 1, 25, true);
+        const previewMaxTrades = clampOrFallback(numInputs.maxConcurrentTrades, draft.maxConcurrentTrades, 1, 100, true);
+        const setApNum = (
+          inputKey: NumericFieldKey,
+          cfgKey: keyof AutopilotLadderConfig,
+          val: string
+        ) => {
+          dirtyRef.current = true;
+          setIsDirty(true);
+          setNumInputs((prev) => ({ ...prev, [inputKey]: val }));
+          const parsed = Number(val);
+          if (val.trim() !== '' && Number.isFinite(parsed)) {
+            setDraft((prev) => ({
+              ...prev,
+              autopilotLadder: {
+                ...DEFAULT_AUTOPILOT_LADDER,
+                ...(prev.autopilotLadder || {}),
+                [cfgKey]: parsed,
+              },
+            }));
+          }
+        };
+
+        return (
+          <div className={`rounded-lg border p-5 space-y-4 ${
+            draft.activeStrategy === 'autopilot_ladder'
+              ? 'border-sky-500/80 bg-white dark:bg-[#0f141f] ring-1 ring-sky-500/20'
+              : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f141f]'
+          }`}>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+                  Autopilot v5 Ladder Basket Inputs (No-Indicator)
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Matches your MT5 EA inputs: raw price lookback, HFT timing, linear lot ladder, and money / % equity basket exit.
+                </p>
+              </div>
+              {draft.activeStrategy !== 'autopilot_ladder' ? (
+                <button
+                  type="button"
+                  onClick={() => setDraft((p) => ({ ...p, activeStrategy: 'autopilot_ladder' }))}
+                  className="rounded-md border border-sky-500 text-sky-700 dark:text-sky-300 px-3 py-1.5 text-xs font-semibold hover:bg-sky-50 dark:hover:bg-sky-950/30 whitespace-nowrap"
+                >
+                  Activate Strategy
+                </button>
+              ) : (
+                <span className="text-[11px] font-semibold text-sky-700 dark:text-sky-400">Active Strategy</span>
+              )}
+            </div>
+
+            {draft.activeStrategy === 'autopilot_ladder' && previewMaxTrades < previewPerGroup && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 px-3 py-2 text-xs text-amber-900 dark:text-amber-200">
+                <span>
+                  Max Open Trades ({previewMaxTrades}) is below trades per group ({previewPerGroup}). Raise Max Open Trades so the full ladder can fill.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const suggested = Math.min(100, previewPerGroup * 3);
+                    setNumField('maxConcurrentTrades', String(suggested));
+                  }}
+                  className="rounded bg-amber-600 hover:bg-amber-500 text-white px-2.5 py-1 text-[11px] font-semibold whitespace-nowrap"
+                >
+                  Set Max to {Math.min(100, previewPerGroup * 3)}
+                </button>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+              {/* No-Indicator Direction Logic */}
+              <div className="space-y-3 rounded-md border border-slate-200/80 dark:border-slate-800 p-3.5">
+                <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                  No-Indicator Direction Logic
+                </div>
+                <div className="grid grid-cols-2 gap-3">
+                  <label className="block">
+                    <span className="text-slate-600 dark:text-slate-400 block mb-1">Price Lookback Window</span>
+                    <input
+                      type="number"
+                      min="1"
+                      max="200"
+                      step="1"
+                      value={numInputs.ap_rawPriceWindow}
+                      onChange={(e) => setApNum('ap_rawPriceWindow', 'rawPriceWindow', e.target.value)}
+                      className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono tabular-nums text-slate-900 dark:text-white"
+                    />
+                  </label>
+                  <label className="block">
+                    <span className="text-slate-600 dark:text-slate-400 block mb-1">Signal Timeframe</span>
+                    <select
+                      value={ap.signalTimeframe}
+                      onChange={(e) =>
+                        setDraft((p) => ({
+                          ...p,
+                          autopilotLadder: {
+                            ...DEFAULT_AUTOPILOT_LADDER,
+                            ...(p.autopilotLadder || {}),
+                            signalTimeframe: e.target.value as Timeframe,
+                          },
+                        }))
+                      }
+                      className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-slate-900 dark:text-white"
+                    >
+                      <option value="15s">15 Seconds</option>
+                      <option value="1m">1 Minute</option>
+                      <option value="5m">5 Minutes</option>
+                      <option value="15m">15 Minutes</option>
+                    </select>
+                  </label>
+                </div>
+              </div>
+
+              {/* HFT Timing */}
+              <div className="space-y-3 rounded-md border border-slate-200/80 dark:border-slate-800 p-3.5">
+                <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                  HFT Timing
+                </div>
+                <div className="grid grid-cols-2 gap-3">
+                  <label className="block">
+                    <span className="text-slate-600 dark:text-slate-400 block mb-1">Fresh Group Wait (s)</span>
+                    <input
+                      type="number"
+                      min="0"
+                      max="3600"
+                      step="1"
+                      value={numInputs.ap_freshGroupCooldownSec}
+                      onChange={(e) => setApNum('ap_freshGroupCooldownSec', 'freshGroupCooldownSec', e.target.value)}
+                      className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono tabular-nums text-slate-900 dark:text-white"
+                    />
+                  </label>
+                  <label className="block">
+                    <span className="text-slate-600 dark:text-slate-400 block mb-1">Wait Per Trade (s)</span>
+                    <input
+                      type="number"
+                      min="1"
+                      max="3600"
+                      step="1"
+                      value={numInputs.ap_tradeIntervalSec}
+                      onChange={(e) => setApNum('ap_tradeIntervalSec', 'tradeIntervalSec', e.target.value)}
+                      className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono tabular-nums text-slate-900 dark:text-white"
+                    />
+                  </label>
+                </div>
+              </div>
+
+              {/* Ladder */}
+              <div className="space-y-3 rounded-md border border-slate-200/80 dark:border-slate-800 p-3.5">
+                <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                  Ladder Sizing
+                </div>
+                <div className="grid grid-cols-2 gap-3">
+                  <label className="block">
+                    <span className="text-slate-600 dark:text-slate-400 block mb-1">Trades per Group</span>
+                    <input
+                      type="number"
+                      min="1"
+                      max="25"
+                      step="1"
+                      value={numInputs.ap_tradesPerGroup}
+                      onChange={(e) => setApNum('ap_tradesPerGroup', 'tradesPerGroup', e.target.value)}
+                      className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono tabular-nums text-slate-900 dark:text-white"
+                    />
+                  </label>
+                  <label className="block">
+                    <span className="text-slate-600 dark:text-slate-400 block mb-1">Group 0 Lot</span>
+                    <input
+                      type="number"
+                      min="0.001"
+                      max="100"
+                      step="any"
+                      value={numInputs.ap_group0Lot}
+                      onChange={(e) => setApNum('ap_group0Lot', 'group0Lot', e.target.value)}
+                      className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono tabular-nums text-slate-900 dark:text-white"
+                    />
+                  </label>
+                  <label className="block">
+                    <span className="text-slate-600 dark:text-slate-400 block mb-1">Increment per Group</span>
+                    <input
+                      type="number"
+                      min="0"
+                      max="100"
+                      step="any"
+                      value={numInputs.ap_lotIncrementPerGroup}
+                      onChange={(e) => setApNum('ap_lotIncrementPerGroup', 'lotIncrementPerGroup', e.target.value)}
+                      className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono tabular-nums text-slate-900 dark:text-white"
+                    />
+                  </label>
+                  <label className="block">
+                    <span className="text-slate-600 dark:text-slate-400 block mb-1">Distance (Points)</span>
+                    <input
+                      type="number"
+                      min="1"
+                      max="500000"
+                      step="any"
+                      value={numInputs.ap_groupDistancePoints}
+                      onChange={(e) => setApNum('ap_groupDistancePoints', 'groupDistancePoints', e.target.value)}
+                      className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono tabular-nums text-slate-900 dark:text-white"
+                    />
+                  </label>
+                </div>
+                <div className="pt-1 font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                  Preview: {[0, 1, 2, 3].map((g) => `G${g}=${(previewG0 + g * previewInc).toFixed(2)}`).join(' · ')} ({previewPerGroup} trades/group)
+                </div>
+              </div>
+
+              {/* Basket Exit & Magic Number */}
+              <div className="space-y-3 rounded-md border border-slate-200/80 dark:border-slate-800 p-3.5">
+                <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                  Basket Exit &amp; Identifier
+                </div>
+                <div className="grid grid-cols-2 gap-3">
+                  <label className="block">
+                    <span className="text-slate-600 dark:text-slate-400 block mb-1">Exit Mode</span>
+                    <select
+                      value={ap.basketExitMode}
+                      onChange={(e) =>
+                        setDraft((p) => ({
+                          ...p,
+                          autopilotLadder: {
+                            ...DEFAULT_AUTOPILOT_LADDER,
+                            ...(p.autopilotLadder || {}),
+                            basketExitMode: e.target.value as AutopilotBasketExitMode,
+                          },
+                        }))
+                      }
+                      className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-slate-900 dark:text-white"
+                    >
+                      <option value="money">money ($)</option>
+                      <option value="percent_equity">percent_equity (%)</option>
+                    </select>
+                  </label>
+                  <label className="block">
+                    <span className="text-slate-600 dark:text-slate-400 block mb-1">
+                      Close When Exceeded ({ap.basketExitMode === 'percent_equity' ? '%' : '$'})
+                    </span>
+                    <input
+                      type="number"
+                      min="0.01"
+                      max="1000000"
+                      step="any"
+                      value={numInputs.ap_basketExitValue}
+                      onChange={(e) => setApNum('ap_basketExitValue', 'basketExitValue', e.target.value)}
+                      className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono tabular-nums text-slate-900 dark:text-white"
+                    />
+                  </label>
+                  <label className="block col-span-2">
+                    <span className="text-slate-600 dark:text-slate-400 block mb-1">Magic Number</span>
+                    <input
+                      type="number"
+                      min="1"
+                      max="2147483647"
+                      step="1"
+                      value={numInputs.ap_magicNumber}
+                      onChange={(e) => setApNum('ap_magicNumber', 'magicNumber', e.target.value)}
+                      className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono tabular-nums text-slate-900 dark:text-white"
+                    />
+                  </label>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Live Strategy Backtester */}
       <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f141f] p-5 space-y-4">

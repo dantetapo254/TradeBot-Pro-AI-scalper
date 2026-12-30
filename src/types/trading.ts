@@ -6,11 +6,44 @@ export type StrategyId =
   | 'auto_adaptive'
   | 'smart_money_concepts'
   | 'bidirectional_adaptive'
+  | 'autopilot_ladder'
   | 'multi_confluence'
   | 'ema_pullback'
   | 'vwap_breakout'
   | 'rsi_reversal'
   | 'bollinger_squeeze';
+
+export type AutopilotBasketExitMode = 'money' | 'percent_equity';
+
+export interface AutopilotLadderConfig {
+  rawPriceWindow: number;        // lookback bars for raw price comparison (no indicators)
+  signalTimeframe: Timeframe;    // e.g. '1m'
+  freshGroupCooldownSec: number; // wait seconds before starting fresh group 0 after basket close
+  tradeIntervalSec: number;      // wait seconds between each single trade inside a group
+  tradesPerGroup: number;        // trades opened per ladder group (e.g. 4)
+  group0Lot: number;             // starting lot size for group 0 (e.g. 0.01)
+  lotIncrementPerGroup: number;  // linear lot added per subsequent group (e.g. 0.01)
+  groupDistancePoints: number;   // adverse point distance before next group opens (e.g. 300)
+  basketExitMode: AutopilotBasketExitMode; // 'money' | 'percent_equity'
+  basketExitValue: number;       // target threshold (USD or % of equity)
+  magicNumber: number;           // MT5 magic number identifier (e.g. 303400)
+}
+
+export interface AutopilotBasketStatus {
+  symbol: string | null;
+  direction: OrderSide | null;
+  groupIndex: number;
+  tradesInGroup: number;
+  tradesPerGroup: number;
+  totalBasketTrades: number;
+  currentLot: number;
+  basketPnl: number;
+  basketTargetUsd: number;
+  lastGroupAnchorPrice: number | null;
+  nextGroupTriggerPrice: number | null;
+  phase: 'idle' | 'cooldown' | 'filling_group' | 'waiting_distance';
+  cooldownRemainingSec?: number;
+}
 
 export type ExecutionMode = 'paper' | 'mt5_live';
 
@@ -210,6 +243,7 @@ export interface RiskSettings {
   collectiveProfitEnabled: boolean;
   collectiveProfitTargetUsd: number;
   collectiveReopenOnClose: boolean;
+  autopilotLadder?: AutopilotLadderConfig;
   watchedSymbols: string[];
 }
 
@@ -345,6 +379,7 @@ export interface AccountSnapshot {
   lastActionText: string | null;
   lastActionLatencyMs: number | null;
   activeStrategyDecision: StrategyDecision | null;
+  autopilotBasket?: AutopilotBasketStatus | null;
   circuitBreakerTripped: boolean;
   circuitBreakerReason: string | null;
   executionMode: ExecutionMode;

@@ -614,12 +614,58 @@ export interface StrategyEvaluation {
   patternName: string | null;
 }
 
+export function evaluateRawPriceDirection(
+  candles: Candle[],
+  windowBars = 5
+): { side: OrderSide; currentPrice: number; lookbackPrice: number; delta: number; windowUsed: number } | null {
+  const safeWindow = Math.max(1, Math.round(windowBars));
+  if (candles.length < 2) return null;
+  const currIdx = candles.length - 1;
+  const refIdx = Math.max(0, currIdx - safeWindow);
+  if (currIdx === refIdx) return null;
+  const currentPrice = candles[currIdx].close;
+  const lookbackPrice = candles[refIdx].close;
+  const delta = currentPrice - lookbackPrice;
+  if (delta === 0) {
+    const barDelta = candles[currIdx].close - candles[currIdx].open;
+    if (barDelta === 0) return null;
+    return {
+      side: barDelta > 0 ? 'BUY' : 'SELL',
+      currentPrice,
+      lookbackPrice,
+      delta: barDelta,
+      windowUsed: currIdx - refIdx,
+    };
+  }
+  return {
+    side: delta > 0 ? 'BUY' : 'SELL',
+    currentPrice,
+    lookbackPrice,
+    delta,
+    windowUsed: currIdx - refIdx,
+  };
+}
+
 export function evaluateScalpSignal(
   candles: Candle[],
   indicators: IndicatorSnapshot,
   patterns: CandlestickPattern[],
-  activeStrategy: StrategyId
+  activeStrategy: StrategyId,
+  rawPriceWindow = 5
 ): StrategyEvaluation | null {
+  if (activeStrategy === 'autopilot_ladder') {
+    const dir = evaluateRawPriceDirection(candles, rawPriceWindow);
+    if (!dir) return null;
+    return {
+      side: dir.side,
+      confidence: 80,
+      strategy: 'autopilot_ladder',
+      strategyLabel: 'Autopilot v5 Ladder',
+      patternName: null,
+      reason: `Raw price ${dir.side === 'BUY' ? 'above' : 'below'} ${dir.windowUsed}-bar lookback (${dir.currentPrice.toFixed(5)} vs ${dir.lookbackPrice.toFixed(5)}) — no indicators`,
+    };
+  }
+
   if (candles.length < 30) return null;
 
   const curr = candles[candles.length - 1];
