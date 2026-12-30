@@ -902,37 +902,68 @@ export function evaluateScalpSignal(
     }
   }
 
-  // 2. VWAP Momentum Breakout
+  // 2. VWAP Momentum Breakout (checks both session VWAP & rolling 24-bar VWAP)
   if (activeStrategy === 'vwap_breakout' || activeStrategy === 'multi_confluence' || isAuto) {
-    const reclaimedVwap = prev.close <= indicators.vwap && curr.close > indicators.vwap;
-    const lostVwap = prev.close >= indicators.vwap && curr.close < indicators.vwap;
-    const highVol = indicators.volumeRatio >= 1.12;
+    const rollingSlice = candles.slice(Math.max(0, candles.length - 25), candles.length - 1);
+    let rPV = 0;
+    let rVol = 0;
+    for (const bar of rollingSlice) {
+      rPV += ((bar.high + bar.low + bar.close) / 3) * bar.volume;
+      rVol += bar.volume;
+    }
+    const rollingVwap = rVol > 0 ? rPV / rVol : indicators.vwap;
+    const anchorVwap =
+      Math.abs(curr.close - indicators.vwap) / Math.max(indicators.vwap, 1e-9) < 0.003
+        ? indicators.vwap
+        : rollingVwap;
 
-    if (reclaimedVwap && highVol && curr.close > prev.high * 0.9998) {
-      let conf = 66 + (indicators.volumeRatio > 1.4 ? 10 : 5);
+    const reclaimedVwap = prev.close <= anchorVwap && curr.close > anchorVwap;
+    const lostVwap = prev.close >= anchorVwap && curr.close < anchorVwap;
+    const bullVwapPush =
+      curr.close > anchorVwap &&
+      curr.close > curr.open &&
+      (reclaimedVwap ||
+        (prev.low <= anchorVwap * 1.001 && curr.close > prev.high * 0.9999) ||
+        (indicators.macdHist > 0 && curr.close > indicators.ema9));
+    const bearVwapPush =
+      curr.close < anchorVwap &&
+      curr.close < curr.open &&
+      (lostVwap ||
+        (prev.high >= anchorVwap * 0.999 && curr.close < prev.low * 1.0001) ||
+        (indicators.macdHist < 0 && curr.close < indicators.ema9));
+    const highVol = indicators.volumeRatio >= 1.02;
+
+    if (bullVwapPush && highVol && (reclaimedVwap || curr.close > prev.close)) {
+      let conf = 68 + (indicators.volumeRatio > 1.3 ? 9 : 4);
+      if (reclaimedVwap) conf += 4;
       if (indicators.ema9 > indicators.ema21) conf += 7;
       if (recentPattern?.bias === 'bullish') conf += 6;
-      if (indicators.rsi14 > 50 && indicators.rsi14 < 74) conf += 4;
+      if (indicators.rsi14 > 48 && indicators.rsi14 < 74) conf += 4;
       candidates.push({
         side: 'BUY',
         confidence: Math.min(95, conf),
         strategy: 'vwap_breakout',
         strategyLabel: 'VWAP Breakout',
         patternName: recentPattern?.name ?? null,
-        reason: `Price reclaimed VWAP on ${indicators.volumeRatio.toFixed(2)}x relative volume`,
+        reason: reclaimedVwap
+          ? `Price reclaimed VWAP on ${indicators.volumeRatio.toFixed(2)}x relative volume`
+          : `Bullish VWAP continuation push on ${indicators.volumeRatio.toFixed(2)}x relative volume`,
       });
-    } else if (lostVwap && highVol && curr.close < prev.low * 1.0002) {
-      let conf = 66 + (indicators.volumeRatio > 1.4 ? 10 : 5);
+    } else if (bearVwapPush && highVol && (lostVwap || curr.close < prev.close)) {
+      let conf = 68 + (indicators.volumeRatio > 1.3 ? 9 : 4);
+      if (lostVwap) conf += 4;
       if (indicators.ema9 < indicators.ema21) conf += 7;
       if (recentPattern?.bias === 'bearish') conf += 6;
-      if (indicators.rsi14 < 50 && indicators.rsi14 > 26) conf += 4;
+      if (indicators.rsi14 < 52 && indicators.rsi14 > 26) conf += 4;
       candidates.push({
         side: 'SELL',
         confidence: Math.min(95, conf),
         strategy: 'vwap_breakout',
         strategyLabel: 'VWAP Breakout',
         patternName: recentPattern?.name ?? null,
-        reason: `Price broke below VWAP on ${indicators.volumeRatio.toFixed(2)}x relative volume`,
+        reason: lostVwap
+          ? `Price broke below VWAP on ${indicators.volumeRatio.toFixed(2)}x relative volume`
+          : `Bearish VWAP rejection push on ${indicators.volumeRatio.toFixed(2)}x relative volume`,
       });
     }
   }
