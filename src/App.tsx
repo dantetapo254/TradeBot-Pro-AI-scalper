@@ -777,18 +777,29 @@ export default function App() {
   // API action handlers
   const handleToggleBot = async () => {
     if (!snapshot) return;
+    const willRun = !snapshot.account.botRunning;
+    if (willRun) {
+      const ws = snapshot.riskSettings.watchedSymbols;
+      if (ws.length !== 1 || ws[0] !== selectedSymbol) {
+        await apiFetch('/api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ watchedSymbols: [selectedSymbol] }),
+        });
+      }
+    }
     const res = await apiFetch('/api/bot/toggle', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ running: !snapshot.account.botRunning }),
+      body: JSON.stringify({ running: willRun }),
     });
     if (res.ok) {
       const data = await res.json();
       setSnapshot(data.snapshot);
       pushToast({
-        title: data.account.botRunning ? 'Auto-Scalping Active' : 'Auto-Scalping Stopped',
+        title: data.account.botRunning ? `Auto-Scalping ${selectedSymbol}` : 'Auto-Scalping Stopped',
         message: data.account.botRunning
-          ? 'Monitoring live setups and managing stops automatically.'
+          ? `Monitoring and opening trades on ${selectedSymbol} only.`
           : 'New automated entries stopped; open positions remain monitored.',
         tone: data.account.botRunning ? 'emerald' : 'amber',
       });

@@ -334,20 +334,27 @@ export function BotControlView({
             <div className="text-right shrink-0">
               <select
                 value={selectedSymbol}
-                onChange={(e) => onSelectSymbol(e.target.value)}
-                aria-label="Active symbol"
+                onChange={(e) => {
+                  const nextSym = e.target.value;
+                  onSelectSymbol(nextSym);
+                  void onSaveSettings({ watchedSymbols: [nextSym] });
+                }}
+                aria-label="Active symbol to trade"
                 className="text-xs font-semibold text-slate-900 dark:text-white bg-transparent text-right cursor-pointer focus:outline-none"
               >
-                {(riskSettings.watchedSymbols.length > 0
-                  ? riskSettings.watchedSymbols
-                  : ticks.map((t) => t.symbol)
+                {(ticks.length > 0
+                  ? ticks.map((t) => t.symbol)
+                  : (snapshot.instruments || []).map((i) => i.symbol)
                 ).map((sym) => (
                   <option key={sym} value={sym} className="bg-white dark:bg-slate-900">
                     {sym}
                   </option>
                 ))}
               </select>
-              <div className="mt-1 text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
+              <div className="mt-0.5 text-[10px] font-medium text-[#15803d] dark:text-emerald-400">
+                Trading {selectedSymbol} only
+              </div>
+              <div className="mt-0.5 text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
                 {timerStr}
               </div>
             </div>

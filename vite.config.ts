@@ -21,10 +21,19 @@ export default defineConfig(() => {
         transform(code: string, id: string) {
           if (process.env.ENABLE_HMR === 'true') return null;
           if (id.includes('/vite/dist/client/client.mjs') || id.endsWith('/@vite/client')) {
-            const patched = code.replace(
-              'transport.connect(createHMRHandler(handleMessage));',
-              '/* HMR WebSocket disabled in preview sandbox */'
-            );
+            const patched = code
+              .replace(
+                'transport.connect(createHMRHandler(handleMessage));',
+                '/* HMR WebSocket disabled in preview sandbox */'
+              )
+              .replace(
+                'else throw new SendBeforeConnectError("send was called before connect");',
+                'else return;'
+              )
+              .replace(
+                'else throw new SendBeforeConnectError("invoke was called before connect");',
+                'else return;'
+              );
             if (patched !== code) {
               return { code: patched, map: null };
             }
@@ -91,7 +100,7 @@ export default defineConfig(() => {
           ],
         },
         devOptions: {
-          enabled: true,
+          enabled: process.env.ENABLE_HMR === 'true',
           type: 'module',
         },
       }),
