@@ -1,6 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Loader2, Play, Plus, ShieldAlert, Zap } from 'lucide-react';
-import { DEFAULT_AUTOPILOT_LADDER, INSTRUMENTS, STRATEGIES } from '../lib/instruments';
+import {
+  DEFAULT_AUTOPILOT_LADDER,
+  DEFAULT_SMC_TRADES_AT_ONCE,
+  DEFAULT_THREE_SPLIT,
+  INSTRUMENTS,
+  STRATEGIES,
+} from '../lib/instruments';
 import { formatUsd } from '../lib/format';
 import { EquityCurveChart } from './EquityCurveChart';
 import type {
@@ -11,6 +17,8 @@ import type {
   BotSnapshot,
   RiskSettings,
   StrategyId,
+  ThreeSplitConfig,
+  ThreeSplitMode,
   Timeframe,
 } from '../types/trading';
 
@@ -68,10 +76,17 @@ type NumericFieldKey =
   | 'ap_lotIncrementPerGroup'
   | 'ap_groupDistancePoints'
   | 'ap_basketExitValue'
-  | 'ap_magicNumber';
+  | 'ap_magicNumber'
+  | 'sp_tp1'
+  | 'sp_tp2'
+  | 'sp_tp3'
+  | 'smcTradesAtOnce';
 
 function toNumericStrings(rs: RiskSettings): Record<NumericFieldKey, string> {
   const ap: AutopilotLadderConfig = { ...DEFAULT_AUTOPILOT_LADDER, ...(rs.autopilotLadder || {}) };
+  const sp: ThreeSplitConfig = rs.threeSplitOrders
+    ? { ...DEFAULT_THREE_SPLIT, ...rs.threeSplitOrders, tpMultipliers: rs.threeSplitOrders.tpMultipliers ?? [...DEFAULT_THREE_SPLIT.tpMultipliers] }
+    : { ...DEFAULT_THREE_SPLIT, tpMultipliers: [...DEFAULT_THREE_SPLIT.tpMultipliers] };
   return {
     quickProfitUsd: String(rs.quickProfitUsd ?? ''),
     collectiveProfitTargetUsd: String(rs.collectiveProfitTargetUsd ?? 5),
@@ -100,6 +115,10 @@ function toNumericStrings(rs: RiskSettings): Record<NumericFieldKey, string> {
     ap_groupDistancePoints: String(ap.groupDistancePoints),
     ap_basketExitValue: String(ap.basketExitValue),
     ap_magicNumber: String(ap.magicNumber),
+    sp_tp1: String(sp.tpMultipliers[0]),
+    sp_tp2: String(sp.tpMultipliers[1]),
+    sp_tp3: String(sp.tpMultipliers[2]),
+    smcTradesAtOnce: String(rs.smcTradesAtOnce ?? DEFAULT_SMC_TRADES_AT_ONCE),
   };
 }
 
@@ -227,6 +246,23 @@ export function StrategiesRiskView({
           basketExitValue: clampOrFallback(numInputs.ap_basketExitValue, draft.autopilotLadder?.basketExitValue ?? 2.0, 0.01, 1_000_000),
           magicNumber: clampOrFallback(numInputs.ap_magicNumber, draft.autopilotLadder?.magicNumber ?? 303400, 1, 2_147_483_647, true),
         },
+        threeSplitOrders: {
+          enabled: Boolean(draft.threeSplitOrders?.enabled),
+          mode: draft.threeSplitOrders?.mode === 'repeat_each' ? 'repeat_each' : 'split_total',
+          tpMultipliers: [
+            clampOrFallback(numInputs.sp_tp1, draft.threeSplitOrders?.tpMultipliers?.[0] ?? 0.6, 0.1, 20),
+            clampOrFallback(numInputs.sp_tp2, draft.threeSplitOrders?.tpMultipliers?.[1] ?? 1.0, 0.1, 20),
+            clampOrFallback(numInputs.sp_tp3, draft.threeSplitOrders?.tpMultipliers?.[2] ?? 1.6, 0.1, 20),
+          ],
+        },
+        smcTradesAtOnce: clampOrFallback(
+          numInputs.smcTradesAtOnce,
+          draft.smcTradesAtOnce ?? DEFAULT_SMC_TRADES_AT_ONCE,
+          1,
+          10,
+          true
+        ),
+        smcLotMode: draft.smcLotMode === 'split_total' ? 'split_total' : 'repeat_each',
       };
       await onSaveSettings(payload);
       lastSyncedJsonRef.current = JSON.stringify(payload);
@@ -1005,6 +1041,225 @@ export function StrategiesRiskView({
           </div>
         </div>
       </div>
+
+      {/* 3-Split Orders on Signal Card */}
+      {(() => {
+        const sp: ThreeSplitConfig = draft.threeSplitOrders
+          ? {
+              ...DEFAULT_THREE_SPLIT,
+              ...draft.threeSplitOrders,
+              tpMultipliers: draft.threeSplitOrders.tpMultipliers ?? [...DEFAULT_THREE_SPLIT.tpMultipliers],
+            }
+          : { ...DEFAULT_THREE_SPLIT, tpMultipliers: [...DEFAULT_THREE_SPLIT.tpMultipliers] };
+        const baseLot = clampOrFallback(numInputs.fixedLotSize, draft.fixedLotSize, 0.001, 500);
+        const legBase = Math.max(0.001, Math.floor((baseLot / 3) * 1000) / 1000);
+        const leg3 = Math.max(0.001, Math.round((baseLot - legBase * 2) * 1000) / 1000);
+        const previewLots =
+          sp.mode === 'repeat_each'
+            ? [baseLot, baseLot, baseLot]
+            : [legBase, legBase, leg3];
+        const previewMaxTrades = clampOrFallback(numInputs.maxConcurrentTrades, draft.maxConcurrentTrades, 1, 100, true);
+
+        const setSplitTp = (index: 0 | 1 | 2, key: 'sp_tp1' | 'sp_tp2' | 'sp_tp3', val: string) => {
+          dirtyRef.current = true;
+          setIsDirty(true);
+          setNumInputs((prev) => ({ ...prev, [key]: val }));
+          const parsed = Number(val);
+          if (val.trim() !== '' && Number.isFinite(parsed)) {
+            setDraft((prev) => {
+              const cur = prev.threeSplitOrders?.tpMultipliers ?? [...DEFAULT_THREE_SPLIT.tpMultipliers];
+              const nextMults: [number, number, number] = [cur[0], cur[1], cur[2]];
+              nextMults[index] = parsed;
+              return {
+                ...prev,
+                threeSplitOrders: {
+                  ...DEFAULT_THREE_SPLIT,
+                  ...(prev.threeSplitOrders || {}),
+                  tpMultipliers: nextMults,
+                },
+              };
+            });
+          }
+        };
+
+        return (
+          <div className="rounded-lg border border-sky-200/80 dark:border-sky-900/60 bg-white dark:bg-[#0f141f] p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+                  3-Split Orders on Signal (BUY / SELL &rarr; 3 Legs)
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  When a BUY or SELL signal triggers, automatically open 3 split orders with staggered TP targets (also built into the downloadable MT5 EA as <span className="font-mono">OpenThreeSplitOrders</span>).
+                </p>
+              </div>
+              <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={sp.enabled}
+                  onChange={(e) =>
+                    setDraft((p) => ({
+                      ...p,
+                      threeSplitOrders: {
+                        ...DEFAULT_THREE_SPLIT,
+                        ...(p.threeSplitOrders || {}),
+                        enabled: e.target.checked,
+                      },
+                    }))
+                  }
+                  className="w-4 h-4 accent-sky-600"
+                />
+                {sp.enabled ? '3-Split Active' : 'Off'}
+              </label>
+            </div>
+
+            {sp.enabled && previewMaxTrades < 3 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 px-3 py-2 text-xs text-amber-900 dark:text-amber-200">
+                <span>
+                  Max Open Trades ({previewMaxTrades}) is below 3. Raise it so all 3 split orders can open together.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setNumField('maxConcurrentTrades', '3')}
+                  className="rounded bg-amber-600 hover:bg-amber-500 text-white px-2.5 py-1 text-[11px] font-semibold whitespace-nowrap"
+                >
+                  Set Max to 3
+                </button>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end text-xs">
+              <label className="sm:col-span-3 block">
+                <span className="text-slate-600 dark:text-slate-400 block mb-1">Lot Split Mode</span>
+                <select
+                  value={sp.mode}
+                  onChange={(e) =>
+                    setDraft((p) => ({
+                      ...p,
+                      threeSplitOrders: {
+                        ...DEFAULT_THREE_SPLIT,
+                        ...(p.threeSplitOrders || {}),
+                        mode: e.target.value as ThreeSplitMode,
+                      },
+                    }))
+                  }
+                  className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-slate-900 dark:text-white"
+                >
+                  <option value="split_total">Divide total lot by 3</option>
+                  <option value="repeat_each">3× full lot per signal</option>
+                </select>
+              </label>
+              <label className="sm:col-span-2 block">
+                <span className="text-slate-600 dark:text-slate-400 block mb-1">TP1 Mult (×)</span>
+                <input
+                  type="number"
+                  min="0.1"
+                  max="20"
+                  step="any"
+                  value={numInputs.sp_tp1}
+                  onChange={(e) => setSplitTp(0, 'sp_tp1', e.target.value)}
+                  className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono tabular-nums text-slate-900 dark:text-white"
+                />
+              </label>
+              <label className="sm:col-span-2 block">
+                <span className="text-slate-600 dark:text-slate-400 block mb-1">TP2 Mult (×)</span>
+                <input
+                  type="number"
+                  min="0.1"
+                  max="20"
+                  step="any"
+                  value={numInputs.sp_tp2}
+                  onChange={(e) => setSplitTp(1, 'sp_tp2', e.target.value)}
+                  className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono tabular-nums text-slate-900 dark:text-white"
+                />
+              </label>
+              <label className="sm:col-span-2 block">
+                <span className="text-slate-600 dark:text-slate-400 block mb-1">TP3 Mult (×)</span>
+                <input
+                  type="number"
+                  min="0.1"
+                  max="20"
+                  step="any"
+                  value={numInputs.sp_tp3}
+                  onChange={(e) => setSplitTp(2, 'sp_tp3', e.target.value)}
+                  className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono tabular-nums text-slate-900 dark:text-white"
+                />
+              </label>
+              <div className="sm:col-span-3 rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/60 px-3 py-2 font-mono text-[11px] text-slate-600 dark:text-slate-300">
+                Legs: {previewLots.map((l) => l.toFixed(2)).join(' / ')}
+              </div>
+            </div>
+
+            {/* Smart Money Concepts (SMC) Multi-Trade Entry */}
+            {(() => {
+              const smcCount = clampOrFallback(
+                numInputs.smcTradesAtOnce,
+                draft.smcTradesAtOnce ?? DEFAULT_SMC_TRADES_AT_ONCE,
+                1,
+                10,
+                true
+              );
+              const smcMode: ThreeSplitMode = draft.smcLotMode === 'split_total' ? 'split_total' : 'repeat_each';
+              return (
+                <div className="pt-3.5 border-t border-slate-100 dark:border-slate-800 space-y-2.5 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h4 className="font-semibold text-slate-900 dark:text-white">
+                        Smart Money Concepts (SMC) — Trades at Once
+                      </h4>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Opens {smcCount} simultaneous staggered orders on every SMC signal (default: 4 trades with TP multipliers 0.5× / 0.9× / 1.35× / 1.9×).
+                      </p>
+                    </div>
+                  </div>
+                  {draft.activeStrategy === 'smart_money_concepts' && previewMaxTrades < smcCount && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 px-3 py-2 text-xs text-amber-900 dark:text-amber-200">
+                      <span>
+                        Max Open Trades ({previewMaxTrades}) is below SMC trades at once ({smcCount}).
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setNumField('maxConcurrentTrades', String(smcCount))}
+                        className="rounded bg-amber-600 hover:bg-amber-500 text-white px-2.5 py-1 text-[11px] font-semibold whitespace-nowrap"
+                      >
+                        Set Max to {smcCount}
+                      </button>
+                    </div>
+                  )}
+                  <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
+                    <label className="sm:col-span-3 block">
+                      <span className="text-slate-600 dark:text-slate-400 block mb-1">SMC Trades per Signal</span>
+                      <input
+                        type="number"
+                        min="1"
+                        max="10"
+                        step="1"
+                        value={numInputs.smcTradesAtOnce}
+                        onChange={(e) => setNumField('smcTradesAtOnce', e.target.value)}
+                        className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono tabular-nums text-slate-900 dark:text-white"
+                      />
+                    </label>
+                    <label className="sm:col-span-4 block">
+                      <span className="text-slate-600 dark:text-slate-400 block mb-1">SMC Lot Mode</span>
+                      <select
+                        value={smcMode}
+                        onChange={(e) => setDraft((p) => ({ ...p, smcLotMode: e.target.value as ThreeSplitMode }))}
+                        className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-slate-900 dark:text-white"
+                      >
+                        <option value="repeat_each">{smcCount}× configured lot (safe at 0.01)</option>
+                        <option value="split_total">Divide total lot by {smcCount}</option>
+                      </select>
+                    </label>
+                    <div className="sm:col-span-5 rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/60 px-3 py-2 font-mono text-[11px] text-slate-600 dark:text-slate-300">
+                      {smcCount} × {smcMode === 'repeat_each' ? baseLot.toFixed(2) : Math.max(0.001, baseLot / smcCount).toFixed(3)} lots on SMC signal
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
+          </div>
+        );
+      })()}
 
       {/* Strategy Selection Grid */}
       <div className="space-y-2.5">

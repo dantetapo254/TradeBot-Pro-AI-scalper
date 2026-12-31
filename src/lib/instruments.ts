@@ -1,4 +1,4 @@
-import type { AutopilotLadderConfig, InstrumentConfig, StrategyMeta, RiskSettings } from '../types/trading';
+import type { AutopilotLadderConfig, InstrumentConfig, StrategyMeta, RiskSettings, ThreeSplitConfig } from '../types/trading';
 
 export const INSTRUMENTS: InstrumentConfig[] = [
   {
@@ -284,7 +284,7 @@ export const STRATEGIES: StrategyMeta[] = [
     name: 'Smart Money Concepts (SMC / ICT)',
     shortName: 'Smart Money (SMC)',
     description:
-      'Trades institutional market structure: Break of Structure (BOS), Change of Character (CHoCH), Buy/Sell-side liquidity sweeps, Fair Value Gaps (FVG), and Order Blocks aligned with Premium/Discount equilibrium zones.',
+      'Trades institutional market structure: Break of Structure (BOS), Change of Character (CHoCH), Buy/Sell-side liquidity sweeps, Fair Value Gaps (FVG), and Order Blocks aligned with Premium/Discount equilibrium zones. Opens 4 staggered trades at once by default (customizable).',
     idealRegime: 'Liquidity sweeps & structural shifts',
     targetRiskReward: '1 : 2.0 – 2.6',
     avgHoldTime: '45s – 5m',
@@ -387,6 +387,14 @@ export const DEFAULT_AUTOPILOT_LADDER: AutopilotLadderConfig = {
   magicNumber: 303400,
 };
 
+export const DEFAULT_THREE_SPLIT: ThreeSplitConfig = {
+  enabled: false,
+  mode: 'split_total',
+  tpMultipliers: [0.6, 1.0, 1.6],
+};
+
+export const DEFAULT_SMC_TRADES_AT_ONCE = 4;
+
 export const DEFAULT_RISK_SETTINGS: RiskSettings = {
   accountBalance: 50000,
   riskPerTradePct: 0.75,
@@ -399,7 +407,7 @@ export const DEFAULT_RISK_SETTINGS: RiskSettings = {
   trailingStepAtr: 0.85,
   breakEvenEnabled: true,
   breakEvenTriggerR: 0.65,
-  maxConcurrentTrades: 3,
+  maxConcurrentTrades: 4,
   lossGuardEnabled: true,
   maxDailyLossUsd: 250,
   maxConsecutiveLosses: 3,
@@ -419,5 +427,8 @@ export const DEFAULT_RISK_SETTINGS: RiskSettings = {
   collectiveProfitTargetUsd: 5,
   collectiveReopenOnClose: true,
   autopilotLadder: { ...DEFAULT_AUTOPILOT_LADDER },
+  threeSplitOrders: { ...DEFAULT_THREE_SPLIT, tpMultipliers: [...DEFAULT_THREE_SPLIT.tpMultipliers] },
+  smcTradesAtOnce: DEFAULT_SMC_TRADES_AT_ONCE,
+  smcLotMode: 'repeat_each',
   watchedSymbols: ['EURUSD'],
 };

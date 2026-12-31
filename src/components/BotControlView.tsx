@@ -92,6 +92,7 @@ export function BotControlView({
   const [quickProfitUsd, setQuickProfitUsd] = useState(String(riskSettings.quickProfitUsd ?? 8));
   const [collectiveEnabled, setCollectiveEnabled] = useState(riskSettings.collectiveProfitEnabled ?? true);
   const [collectiveTargetUsd, setCollectiveTargetUsd] = useState(String(riskSettings.collectiveProfitTargetUsd ?? 5));
+  const [threeSplitEnabled, setThreeSplitEnabled] = useState(Boolean(riskSettings.threeSplitOrders?.enabled));
 
   useEffect(() => {
     const id = setInterval(() => setNowTick((n) => n + 1), 1000);
@@ -110,6 +111,7 @@ export function BotControlView({
     setQuickProfitUsd(String(riskSettings.quickProfitUsd ?? 8));
     setCollectiveEnabled(riskSettings.collectiveProfitEnabled ?? true);
     setCollectiveTargetUsd(String(riskSettings.collectiveProfitTargetUsd ?? 5));
+    setThreeSplitEnabled(Boolean(riskSettings.threeSplitOrders?.enabled));
   };
 
   const toggleConfigPanel = () => {
@@ -212,6 +214,11 @@ export function BotControlView({
         quickProfitUsd: qp,
         collectiveProfitEnabled: collectiveEnabled,
         collectiveProfitTargetUsd: cpTarget,
+        threeSplitOrders: {
+          enabled: threeSplitEnabled,
+          mode: riskSettings.threeSplitOrders?.mode ?? 'split_total',
+          tpMultipliers: riskSettings.threeSplitOrders?.tpMultipliers ?? [0.6, 1.0, 1.6],
+        },
       });
       setConfigOpen(false);
     } finally {
@@ -805,6 +812,18 @@ export function BotControlView({
                   </label>
                 )}
               </div>
+
+              <label className="flex items-center justify-between gap-2 rounded-xl bg-[#f7f5f1] dark:bg-slate-900/60 border border-[#ebe7df] dark:border-slate-800 px-3 py-2.5 cursor-pointer">
+                <span className="font-semibold text-slate-800 dark:text-slate-200">
+                  3-Split Orders on Signal (BUY/SELL &rarr; 3 Legs)
+                </span>
+                <input
+                  type="checkbox"
+                  checked={threeSplitEnabled}
+                  onChange={(e) => setThreeSplitEnabled(e.target.checked)}
+                  className="w-4 h-4 accent-sky-600"
+                />
+              </label>
 
               <div className="flex items-center gap-2">
                 <button

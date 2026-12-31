@@ -45,6 +45,14 @@ export interface AutopilotBasketStatus {
   cooldownRemainingSec?: number;
 }
 
+export type ThreeSplitMode = 'split_total' | 'repeat_each';
+
+export interface ThreeSplitConfig {
+  enabled: boolean;                        // when true, each BUY/SELL signal opens 3 split orders
+  mode: ThreeSplitMode;                    // 'split_total' divides lot into 3 legs; 'repeat_each' opens 3x lot
+  tpMultipliers: [number, number, number]; // TP distance multipliers for leg 1, 2, 3
+}
+
 export type ExecutionMode = 'paper' | 'mt5_live';
 
 export type AssetCategory = 'Stocks' | 'Indices' | 'Forex' | 'Commodities' | 'Crypto' | 'Synthetics';
@@ -244,6 +252,9 @@ export interface RiskSettings {
   collectiveProfitTargetUsd: number;
   collectiveReopenOnClose: boolean;
   autopilotLadder?: AutopilotLadderConfig;
+  threeSplitOrders?: ThreeSplitConfig;
+  smcTradesAtOnce?: number;
+  smcLotMode?: ThreeSplitMode;
   watchedSymbols: string[];
 }
 

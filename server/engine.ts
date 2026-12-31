@@ -23,11 +23,15 @@ import type {
   StrategyDecision,
   StrategyId,
   SymbolChartPayload,
+  ThreeSplitConfig,
+  ThreeSplitMode,
   Timeframe,
 } from '../src/types/trading.ts';
 import {
   DEFAULT_AUTOPILOT_LADDER,
   DEFAULT_RISK_SETTINGS,
+  DEFAULT_SMC_TRADES_AT_ONCE,
+  DEFAULT_THREE_SPLIT,
   INSTRUMENT_MAP,
   INSTRUMENTS,
   STRATEGY_MAP,
@@ -1162,7 +1166,43 @@ export class ScalpingEngine {
                 cfg
               );
 
-        if (this.executionMode === 'mt5_live') {
+        const isSmcSignal = evalResult.strategy === 'smart_money_concepts';
+        const smcCount = this.getSmcTradesAtOnce();
+        const splitCfg = this.getThreeSplitConfig();
+        const canSendLive = mt5Status && mt5Status.connected && mt5Status.accountMatched !== false;
+
+        if (isSmcSignal && smcCount > 1) {
+          if (this.executionMode !== 'mt5_live' || canSendLive) {
+            const opened = this.openSplitOrders({
+              symbol: sym,
+              side: evalResult.side,
+              totalLotSize: lots,
+              entryPrice: entry,
+              stopLoss: sl,
+              tpDistance: tpDist,
+              strategy: evalResult.strategy,
+              strategyLabel: evalResult.strategyLabel,
+              count: smcCount,
+              mode: this.riskSettings.smcLotMode === 'split_total' ? 'split_total' : 'repeat_each',
+              tpMultipliers: [0.5, 0.9, 1.35, 1.9],
+            });
+            if (opened > 0) signal.status = 'executed';
+          }
+        } else if (splitCfg.enabled) {
+          if (this.executionMode !== 'mt5_live' || canSendLive) {
+            const opened = this.openThreeSplitOrders({
+              symbol: sym,
+              side: evalResult.side,
+              totalLotSize: lots,
+              entryPrice: entry,
+              stopLoss: sl,
+              tpDistance: tpDist,
+              strategy: evalResult.strategy,
+              strategyLabel: evalResult.strategyLabel,
+            });
+            if (opened > 0) signal.status = 'executed';
+          }
+        } else if (this.executionMode === 'mt5_live') {
           if (mt5Status && mt5Status.connected && mt5Status.accountMatched !== false) {
             try {
               this.enqueueLiveMt5Order({
@@ -1206,6 +1246,143 @@ export class ScalpingEngine {
         }
       }
     }
+  }
+
+  private getThreeSplitConfig(): ThreeSplitConfig {
+    const raw = this.riskSettings.threeSplitOrders;
+    if (!raw) {
+      return { ...DEFAULT_THREE_SPLIT, tpMultipliers: [...DEFAULT_THREE_SPLIT.tpMultipliers] };
+    }
+    const mults = Array.isArray(raw.tpMultipliers) && raw.tpMultipliers.length === 3
+      ? ([
+          Math.max(0.1, Math.min(20, Number(raw.tpMultipliers[0]) || 0.6)),
+          Math.max(0.1, Math.min(20, Number(raw.tpMultipliers[1]) || 1.0)),
+          Math.max(0.1, Math.min(20, Number(raw.tpMultipliers[2]) || 1.6)),
+        ] as [number, number, number])
+      : ([...DEFAULT_THREE_SPLIT.tpMultipliers] as [number, number, number]);
+    return {
+      enabled: Boolean(raw.enabled),
+      mode: raw.mode === 'repeat_each' ? 'repeat_each' : 'split_total',
+      tpMultipliers: mults,
+    };
+  }
+
+  private getSmcTradesAtOnce(): number {
+    const raw = this.riskSettings.smcTradesAtOnce;
+    if (typeof raw === 'number' && Number.isFinite(raw)) {
+      return Math.max(1, Math.min(10, Math.round(raw)));
+    }
+    return DEFAULT_SMC_TRADES_AT_ONCE;
+  }
+
+  public openSplitOrders(params: {
+    symbol: string;
+    side: OrderSide;
+    totalLotSize: number;
+    entryPrice: number;
+    stopLoss: number;
+    tpDistance: number;
+    strategy: StrategyId;
+    strategyLabel: string;
+    count: number;
+    mode: ThreeSplitMode;
+    tpMultipliers: number[];
+    skipStops?: boolean;
+  }): number {
+    const state = this.symbols.get(params.symbol);
+    if (!state) return 0;
+
+    const count = Math.max(1, Math.min(10, Math.round(params.count)));
+    const cleanTotal = Math.max(0.001, Math.min(500, Math.round(params.totalLotSize * 1000) / 1000));
+    const legLots: number[] = [];
+
+    if (params.mode === 'repeat_each') {
+      for (let i = 0; i < count; i++) legLots.push(cleanTotal);
+    } else {
+      const base = Math.max(0.001, Math.floor((cleanTotal / count) * 1000) / 1000);
+      let assigned = 0;
+      for (let i = 0; i < count - 1; i++) {
+        legLots.push(base);
+        assigned += base;
+      }
+      legLots.push(Math.max(0.001, Math.round((cleanTotal - assigned) * 1000) / 1000));
+    }
+
+    let opened = 0;
+    for (let i = 0; i < count; i++) {
+      if (this.countActiveTrades() >= this.riskSettings.maxConcurrentTrades) {
+        if (opened === 0) {
+          this.lastActionText = `${count}-Split ${params.side} skipped — max open trades (${this.riskSettings.maxConcurrentTrades}) reached`;
+        }
+        break;
+      }
+      const mult =
+        params.tpMultipliers[i] ??
+        (count > 1 ? 0.5 + (i / (count - 1)) * 1.4 : 1.0);
+      const legTp = params.skipStops
+        ? 0
+        : roundPrice(
+            params.side === 'BUY'
+              ? params.entryPrice + params.tpDistance * mult
+              : params.entryPrice - params.tpDistance * mult,
+            state.config
+          );
+      const legLabel = `${params.strategyLabel} (${i + 1}/${count})`;
+      try {
+        if (this.executionMode === 'mt5_live') {
+          this.enqueueLiveMt5Order({
+            symbol: params.symbol,
+            side: params.side,
+            lotSize: legLots[i],
+            stopLoss: params.skipStops ? 0 : params.stopLoss,
+            takeProfit: legTp,
+            strategyLabel: legLabel,
+            skipStops: params.skipStops,
+          });
+        } else {
+          this.openPositionInternal({
+            symbol: params.symbol,
+            side: params.side,
+            lotSize: legLots[i],
+            stopLoss: params.skipStops ? 0 : params.stopLoss,
+            takeProfit: legTp,
+            strategy: params.strategy,
+            strategyLabel: legLabel,
+            skipStops: params.skipStops,
+          });
+        }
+        opened++;
+      } catch (err) {
+        this.lastActionText = err instanceof Error ? err.message : `${count}-Split leg ${i + 1}/${count} failed`;
+        break;
+      }
+    }
+
+    if (opened > 0) {
+      this.lastActionText = `${count}-Split ${params.side} ${params.symbol}: opened ${opened}/${count} legs (${legLots.slice(0, opened).map((l) => l.toFixed(2)).join(' + ')} lots)`;
+      this.persistState();
+    }
+    return opened;
+  }
+
+  public openThreeSplitOrders(params: {
+    symbol: string;
+    side: OrderSide;
+    totalLotSize: number;
+    entryPrice: number;
+    stopLoss: number;
+    tpDistance: number;
+    strategy: StrategyId;
+    strategyLabel: string;
+    skipStops?: boolean;
+  }): number {
+    const splitCfg = this.getThreeSplitConfig();
+    return this.openSplitOrders({
+      ...params,
+      count: 3,
+      mode: splitCfg.mode,
+      tpMultipliers: splitCfg.tpMultipliers,
+    });
   }
 
   private normalizeSymbolKey(raw: string): string {
@@ -2316,6 +2493,44 @@ export class ScalpingEngine {
       };
     } else if (!next.autopilotLadder) {
       next.autopilotLadder = { ...DEFAULT_AUTOPILOT_LADDER };
+    }
+    if (patch.threeSplitOrders && typeof patch.threeSplitOrders === 'object') {
+      const prev = this.getThreeSplitConfig();
+      const inc = patch.threeSplitOrders;
+      const mults =
+        Array.isArray(inc.tpMultipliers) && inc.tpMultipliers.length === 3
+          ? ([
+              typeof inc.tpMultipliers[0] === 'number' && Number.isFinite(inc.tpMultipliers[0])
+                ? Math.max(0.1, Math.min(20, Math.round(inc.tpMultipliers[0] * 100) / 100))
+                : prev.tpMultipliers[0],
+              typeof inc.tpMultipliers[1] === 'number' && Number.isFinite(inc.tpMultipliers[1])
+                ? Math.max(0.1, Math.min(20, Math.round(inc.tpMultipliers[1] * 100) / 100))
+                : prev.tpMultipliers[1],
+              typeof inc.tpMultipliers[2] === 'number' && Number.isFinite(inc.tpMultipliers[2])
+                ? Math.max(0.1, Math.min(20, Math.round(inc.tpMultipliers[2] * 100) / 100))
+                : prev.tpMultipliers[2],
+            ] as [number, number, number])
+          : prev.tpMultipliers;
+      next.threeSplitOrders = {
+        enabled: typeof inc.enabled === 'boolean' ? inc.enabled : prev.enabled,
+        mode: inc.mode === 'repeat_each' || inc.mode === 'split_total' ? inc.mode : prev.mode,
+        tpMultipliers: mults,
+      };
+    } else if (!next.threeSplitOrders) {
+      next.threeSplitOrders = {
+        ...DEFAULT_THREE_SPLIT,
+        tpMultipliers: [...DEFAULT_THREE_SPLIT.tpMultipliers],
+      };
+    }
+    if (typeof patch.smcTradesAtOnce === 'number' && Number.isFinite(patch.smcTradesAtOnce)) {
+      next.smcTradesAtOnce = Math.max(1, Math.min(10, Math.round(patch.smcTradesAtOnce)));
+    } else if (typeof next.smcTradesAtOnce !== 'number') {
+      next.smcTradesAtOnce = DEFAULT_SMC_TRADES_AT_ONCE;
+    }
+    if (patch.smcLotMode === 'split_total' || patch.smcLotMode === 'repeat_each') {
+      next.smcLotMode = patch.smcLotMode;
+    } else if (!next.smcLotMode) {
+      next.smcLotMode = 'repeat_each';
     }
     if (Array.isArray(patch.watchedSymbols)) {
       const valid = patch.watchedSymbols
